@@ -45,6 +45,7 @@ def main(argv=None):
     parser.add_argument("--local", default=str(Path.home()/"Library/CloudStorage/OneDrive-Personal"))
     source = parser.add_mutually_exclusive_group(required=True)
     source.add_argument("--remote", help="matching configured read-only rclone remote")
+    source.add_argument("--saved-audit",type=Path,help="reuse earlier normalized audit; offline comparison, not live cloud")
     source.add_argument("--cloud-json", type=Path, help="previous completed cloud snapshot on SSD; not a fresh live listing")
     parser.add_argument("--baseline", type=Path, help="completed historical reconciliation.tsv; optional")
     parser.add_argument("--baseline-count", type=int, help="find completed historical baseline with this cloud file count")
@@ -78,7 +79,7 @@ def main(argv=None):
         script = Path(__file__).resolve().with_name("reconcile.py")
         cmd = [sys.executable,str(script),"--local",args.local,"--out",str(out),
                "--scan-timeout",str(args.scan_timeout),"--workers",str(args.workers),
-               "--progress-interval",str(args.progress_interval)]
+               "--progress-interval",str(args.progress_interval),"--local-passes",str(args.local_passes),"--local-retry-delay",str(args.local_retry_delay)]
         if args.remote:
             cmd.extend(["--remote",args.remote,"--cloud-list-mode",args.cloud_list_mode])
             if args.cloud_debug:
@@ -86,10 +87,10 @@ def main(argv=None):
         else:
             if args.cloud_list_mode!="auto" or args.cloud_debug:
                 raise ValueError("Cloud listing options require a live remote")
-            checkpoint = args.cloud_json.expanduser().resolve(strict=True)
+            checkpoint = (args.saved_audit or args.cloud_json).expanduser().resolve(strict=True)
             if volume not in checkpoint.parents or checkpoint.stat().st_dev != volume.stat().st_dev:
                 raise ValueError("Cloud snapshot must be on selected SSD")
-            cmd.extend(["--cloud-json",str(checkpoint)])
+            cmd.extend(["--saved-audit" if args.saved_audit else "--cloud-json",str(checkpoint)])
         if baseline:
             cmd.extend(["--baseline-tsv",str(baseline)])
             print("Historical baseline:",baseline,flush=True)

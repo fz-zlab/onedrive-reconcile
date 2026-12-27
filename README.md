@@ -2,7 +2,7 @@
 
 Independent, read-only comparison of a local OneDrive folder and the online drive. A green sync indicator is not proof that the two file inventories agree.
 
-## Quick start (macOS) — v1.3
+## Quick start (macOS) — v1.4
 
 Requirements: Python 3.10+ and [rclone](https://rclone.org/) (only needed for live cloud listings and staged recovery). Configure a OneDrive remote once with `rclone config`. Choose the intended Microsoft account and drive, and verify the remote and its folder correspond to your local sync root. Prefer read-only OAuth scopes where your rclone version/account permits; the utility itself never uploads, syncs or deletes remote files.
 
@@ -217,3 +217,34 @@ matching candidates inside a retained cloud folder. All sources are read-only;
 choose a new output directory under the audit. QuickXor matches are not
 cryptographic content verification, and no exact-path archive match does not
 establish loss. No live OneDrive calls or repairs are performed.
+
+
+## File Provider metadata may arrive lazily (v1.4)
+
+A macOS placeholder directory can report a successful empty enumeration
+before the provider populates its descendants. A green sync indicator and
+a single walk are not proof of completeness. On macOS, the default is now
+up to three independent metadata passes, with 30 seconds between them.
+Specify `--local-passes 6 --local-retry-delay 30` for a more thorough retry.
+The audit stops early when all saved cloud file paths are observed without
+errors, or after three identical local inventories; stable missing paths
+remain uncertain. Every completed pass has its own inventory, scan-error
+report and receipt, and the final inventory is strictly the last pass,
+never a union that could conceal disappeared items. The metadata-only
+workflow does not intentionally hydrate content. macOS cloud-only paths
+are marked uncertain even for single-pass audits.
+
+To repeat just the local inventory using a previously saved normalized
+cloud inventory (without any rclone network requests):
+
+```sh
+bash run_onedrive_audit.sh --ssd "/Volumes/ExternalDrive" \
+  --saved-audit "/Volumes/ExternalDrive/OneDrive-Reconciliation/Audit-EXAMPLE" \
+  --local-passes 6 --local-retry-delay 30
+```
+
+The saved audit is checked against its original entry and file counts.
+A new report directory preserves the original audit and all new checkpoints.
+The cloud inventory is historical, so this is not a fresh live verification
+and never authorizes repairs or deletions. Provider metadata enumeration may
+still cause network requests from OneDrive itself.

@@ -12,12 +12,13 @@ import subprocess
 import sys
 import time
 from progress import Progress
+from local_rescan import repeated_local_scan, load_saved_audit
 from cloud_strategy import choose_strategy, validate_delta_tree
 import unicodedata
 from collections import defaultdict, Counter
 from datetime import datetime, timezone
 
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 DATALESS = 0x40000000  # macOS SF_DATALESS File Provider flag
 
 def excluded(p):
@@ -406,7 +407,7 @@ def cloud_tsv(path, headerless=False):
             put(items,p,{"kind":"file","size":int(row[si]),"hashes":{}})
     return items
 
-def compare(local, cloud, incomplete=False, files_only=False, local_gaps=None, snapshot=False):
+def compare(local, cloud, incomplete=False, files_only=False, local_gaps=None, snapshot=False, local_absence_uncertain=False):
     if files_only:
         local = {p:x for p,x in local.items() if x["kind"]=="file"}
     groups = defaultdict(set)
@@ -422,7 +423,7 @@ def compare(local, cloud, incomplete=False, files_only=False, local_gaps=None, s
         collisions = sorted(groups[norm(p)])
         match = ""
         if l is None:
-            uncertain = snapshot or (incomplete if local_gaps is None else covered_by_gap(p))
+            uncertain = snapshot or local_absence_uncertain or (incomplete if local_gaps is None else covered_by_gap(p))
             status = "uncertain_cloud_only" if uncertain else "cloud_only"
         elif c is None:
             status = "uncertain_local_only" if snapshot or (local_gaps is None and incomplete) else "local_only"
@@ -509,6 +510,11 @@ def audit_into(args,root,out,progress):
         cloud = stream_cloud_listing(strategy["listing"],out,progress,validator,strategy["selected"])
         files_only = False
         source = "live rclone listing"
+    elif args.saved_audit:
+        progress.phase("load_saved_audit")
+        cloud = load_saved_audit(args.saved_audit,valid_path)
+        files_only = False
+        source = "previous normalized audit inventory (not a live listing)"
     elif args.cloud_json:
         progress.phase("load_cloud_snapshot")
         cloud = load_cloud_checkpoint(Path(args.cloud_json))
@@ -528,18 +534,24 @@ def audit_into(args,root,out,progress):
     # This normalized snapshot is written before local scanning, even if
     # later work is interrupted.
     write_json(out/"cloud-inventory.json",cloud)
-    progress.phase("local_scan")
-    with (out/"local-checkpoints.jsonl").open("x",encoding="utf-8") as stream:
-        local, errors, ignored = scan_bounded(root,args.hash_local,args.hydrate_placeholders,
-            args.scan_timeout,args.workers,args.split_depth,local_checkpoint_writer(stream),progress)
+    if args.local_passes>1:
+        local,errors,ignored,passes = repeated_local_scan(root,cloud,out,progress,args,scan_bounded,local_checkpoint_writer,write_json)
+    else:
+        progress.phase("local_scan")
+        with (out/"local-checkpoints.jsonl").open("x",encoding="utf-8") as stream:
+            local, errors, ignored = scan_bounded(root,args.hash_local,args.hydrate_placeholders,
+                args.scan_timeout,args.workers,args.split_depth,local_checkpoint_writer(stream),progress)
+        passes=[]
     write_json(out/"local-inventory.json",local)
     write_json(out/"scan-errors.json",errors)
     write_json(out/"ignored.json",ignored)
     progress.phase("compare")
     baseline = cloud_tsv(args.baseline_tsv) if args.baseline_tsv else None
     gaps = [x["path"] for x in errors if x.get("stage")!="hash"] + [x["path"] for x in ignored if x["reason"]=="symlink or non-regular object"]
-    incomplete = bool(errors or gaps or not args.remote or not local and not args.allow_empty_local)
-    rows = compare(local,cloud,incomplete,files_only,gaps if local or args.allow_empty_local else ["."] ,not args.remote)
+    metadata_uncertain = sys.platform=="darwin" or args.local_passes>1
+    missing_metadata = metadata_uncertain and any(p not in local for p in cloud)
+    incomplete = bool(errors or gaps or not args.remote or missing_metadata or not local and not args.allow_empty_local)
+    rows = compare(local,cloud,incomplete,files_only,gaps if local or args.allow_empty_local else ["."],not args.remote,metadata_uncertain)
     columns = ["relative_path","classification","exact_path_classification","local_logical_size","cloud_logical_size","local_placeholder","compared_hashes","name_variants"]
     progress.phase("write_reports")
     write_tsv(out/"reconciliation.tsv",rows,columns)
@@ -572,7 +584,7 @@ def audit_into(args,root,out,progress):
                     duplicate_rows.append({"side":side,"hash_type":h,"hash":digest,"size":size,"relative_path":p})
     write_tsv(out/"duplicate-candidates.tsv",duplicate_rows,["side","hash_type","hash","size","relative_path"])
     summary = {"version":VERSION,"started":start,"finished":datetime.now(timezone.utc).isoformat(),"cloud_source":source,"cloud_listing_method":strategy["selected"] if strategy else "snapshot",
-               "local_root":str(root),"remote":args.remote,"local_entries":len(local),"local_files":sum(e["kind"]=="file" for e in local.values()),"cloud_entries":len(cloud),"scan_errors":len(errors),"ignored":len(ignored),
+               "local_root":str(root),"remote":args.remote,"local_passes_completed":len(passes) or 1,"local_absence_metadata_uncertain":bool(missing_metadata),"local_entries":len(local),"local_files":sum(e["kind"]=="file" for e in local.values()),"cloud_entries":len(cloud),"scan_errors":len(errors),"ignored":len(ignored),
                "incomplete_or_snapshot":incomplete,"hashing_enabled":args.hash_local,"hydrate_placeholders":args.hydrate_placeholders,"excluded_scope":["Personal Vault",".DS_Store"],"cloud_files":file_count,"local_placeholders":sum(e.get("placeholder",False) for e in local.values()),"classifications":dict(Counter(r["classification"] for r in rows)),
                "warning":"Live enumeration is not an atomic snapshot. Same size is not proof of equal content."}
     write_json(out/"summary.json",summary)
@@ -595,6 +607,7 @@ def main(argv=None):
     g=parser.add_mutually_exclusive_group(required=True)
     g.add_argument("--remote",help="configured rclone OneDrive remote and matching folder")
     g.add_argument("--cloud-json",help="rclone lsjson snapshot")
+    g.add_argument("--saved-audit",help="reuse normalized inventory and summary of earlier audit; no live requests")
     g.add_argument("--cloud-tsv",help="previous relative_path/logical_size inventory")
     parser.add_argument("--legacy-headerless",action="store_true",help="old two-column cloud TSV without header")
     parser.add_argument("--baseline-tsv",help="historical TSV to compare with current cloud inventory")
@@ -603,6 +616,8 @@ def main(argv=None):
     parser.add_argument("--allow-empty-cloud",action="store_true",help="explicitly permit an empty cloud listing")
     parser.add_argument("--scan-timeout",type=float,default=120,help="seconds per bounded scan worker")
     parser.add_argument("--workers",type=int,default=4,help="number of concurrent subtree workers")
+    parser.add_argument("--local-passes",type=int,default=3 if sys.platform=="darwin" else 1,help="maximum independent local metadata passes; macOS default 3")
+    parser.add_argument("--local-retry-delay",type=float,default=30,help="seconds between local passes")
     parser.add_argument("--split-depth",type=int,default=4,help="maximum fallback subtree subdivisions")
     parser.add_argument("--files-only",action="store_true",help="JSON snapshot omitted folders")
     parser.add_argument("--out",required=True,help="new private report directory outside source and repo")
@@ -614,7 +629,7 @@ def main(argv=None):
     parser.add_argument("--path-threshold",type=int,default=350,help="warning threshold, not a definitive provider limit")
     args=parser.parse_args(argv)
     try:
-        if args.path_threshold < 1 or args.scan_timeout <= 0 or args.progress_interval <= 0 or not 1<=args.workers<=16 or args.split_depth<0:
+        if args.path_threshold < 1 or args.scan_timeout <= 0 or args.progress_interval <= 0 or not 1<=args.workers<=16 or args.split_depth<0 or not 1<=args.local_passes<=12 or args.local_retry_delay<0:
             raise ValueError("Invalid scan limits")
         if not args.remote and (args.cloud_list_mode!="auto" or args.cloud_debug):
             raise ValueError("Cloud listing options require a live remote")
