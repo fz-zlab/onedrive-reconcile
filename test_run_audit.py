@@ -1,3 +1,4 @@
+import json
 import tempfile
 import unittest
 from pathlib import Path
@@ -31,6 +32,25 @@ class RunnerTests(unittest.TestCase):
             p=self.make(root,"-a","a\t1\nb\t2\n")
             self.make(root,"-b","b\t2\na\t1\n")
             self.assertEqual(choose_baseline(root,2),p)
+    def test_saved_audit_runner_end_to_end(self):
+        with tempfile.TemporaryDirectory() as t:
+            volume=Path(t)
+            local=volume/"local";local.mkdir()
+            (local/"a").write_text("a")
+            saved=volume/"saved";saved.mkdir()
+            entry={"kind":"file","size":1,"hashes":{}}
+            (saved/"cloud-inventory.json").write_text(json.dumps({"a":entry,"missing":entry}))
+            (saved/"summary.json").write_text(json.dumps({"cloud_files":2,"cloud_entries":2}))
+            with patch("run_audit.os.path.ismount",return_value=True):
+                result=main(["--ssd",t,"--local",str(local),"--saved-audit",str(saved),
+                             "--local-passes","2","--local-retry-delay","0"])
+            self.assertEqual(result,2)
+            reports=list((volume/"OneDrive-Reconciliation").glob("Audit-*"))
+            self.assertEqual(len(reports),1)
+            summary=json.loads((reports[0]/"summary.json").read_text())
+            self.assertEqual(summary["local_passes_completed"],2)
+            self.assertEqual(summary["classifications"]["uncertain_cloud_only"],1)
+            self.assertFalse((reports[0]/"RECONCILIATION-COMPLETE.txt").exists())
     def test_unmounted_rejected(self):
         with tempfile.TemporaryDirectory() as t:
             with patch("run_audit.os.path.ismount",return_value=False):

@@ -51,6 +51,8 @@ def main(argv=None):
     parser.add_argument("--baseline-count", type=int, help="find completed historical baseline with this cloud file count")
     parser.add_argument("--scan-timeout", type=float, default=180)
     parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument("--local-passes", type=int, default=3 if sys.platform=="darwin" else 1)
+    parser.add_argument("--local-retry-delay", type=float, default=30)
     parser.add_argument("--cloud-list-mode",choices=["auto","delta","walk"],default="auto")
     parser.add_argument("--cloud-debug",action="store_true")
     parser.add_argument("--progress-interval",type=float,default=15)
