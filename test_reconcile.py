@@ -4,6 +4,8 @@ import os
 from pathlib import Path
 import subprocess
 import tempfile
+import stat
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 import reconcile
@@ -64,6 +66,81 @@ class Reconciliation(unittest.TestCase):
                 result=reconcile.main(["--local",str(root),"--remote","test:","--out",str(p/"report"),"--hash-local"])
             self.assertEqual(result,0)
             self.assertEqual(json.loads((p/"report"/"summary.json").read_text())["classifications"],{"hash_match":1})
+    def test_headerless_and_malformed_legacy(self):
+        with tempfile.TemporaryDirectory() as t:
+            p = Path(t)/"old.tsv"
+            p.write_text("a\t0\nb\t99\n")
+            self.assertEqual(reconcile.cloud_tsv(p,True)["b"]["size"],99)
+            for bad in ("a\t1\na\t1\n","a\t1\textra\n","a\t-1\n","a\t+1\n"):
+                p.write_text(bad)
+                with self.assertRaises(ValueError):
+                    reconcile.cloud_tsv(p,True)
+
+    def test_gap_is_scoped(self):
+        cloud = {"blocked/a":entry(1),"elsewhere/a":entry(1)}
+        rows = reconcile.compare({},cloud,True,False,["blocked"],False)
+        self.assertEqual([r["classification"] for r in rows],["uncertain_cloud_only","cloud_only"])
+
+    def test_dataless_skip(self):
+        with tempfile.TemporaryDirectory() as t:
+            root=Path(t); p=root/"a";p.write_bytes(b"x")
+            original=p.stat()
+            fake=SimpleNamespace(st_mode=stat.S_IFREG,st_size=0,st_mtime_ns=original.st_mtime_ns,
+                                 st_flags=reconcile.DATALESS)
+            class FakeEntry:
+                name="a";path=str(p)
+                def stat(self,follow_symlinks=False):return fake
+            class FakeScan:
+                def __enter__(self):return iter([FakeEntry()])
+                def __exit__(self,*args):pass
+            with patch("reconcile.os.scandir",return_value=FakeScan()),patch("reconcile.hashes") as h:
+                items,errors,ignored=reconcile.scan_local(root,True)
+            h.assert_not_called()
+            self.assertTrue(items["a"]["placeholder"])
+            self.assertEqual(reconcile.compare(items,{"a":entry(12)})[0]["classification"],"local_placeholder_unverified")
+
+    def test_vault_excluded(self):
+        with tempfile.TemporaryDirectory() as t:
+            p=Path(t);v=p/"Personal Vault";v.mkdir();(v/"secret").touch()
+            local,errors,ignored=reconcile.scan_local(p)
+            self.assertEqual(local,{})
+            self.assertEqual(ignored[0]["reason"],"Personal Vault excluded")
+            self.assertEqual(reconcile.cloud_json([{"Path":"Personal Vault/x","IsDir":False,"Size":0}]),{})
+
+    def test_bounded_real_subtrees(self):
+        with tempfile.TemporaryDirectory() as t:
+            root=Path(t);(root/"nested").mkdir();(root/"nested"/"a").write_bytes(b"abc");(root/"b").touch()
+            items,errors,ignored=reconcile.scan_bounded(root,workers=2)
+            self.assertEqual(set(items),{"nested","nested/a","b"})
+            self.assertEqual(errors,[])
+
+    def test_bounded_timeout_subdivision(self):
+        with tempfile.TemporaryDirectory() as t:
+            root=Path(t);a=root/"a";b=a/"b";b.mkdir(parents=True)
+            def fake_run(cmd,**kw):
+                base=Path(cmd[3]); shallow=cmd[-1]=="1"
+                if base==a and not shallow:
+                    raise subprocess.TimeoutExpired(cmd,1)
+                if base==root:
+                    data=[{"a":entry(None,kind="dir")},[],[]]
+                elif base==a:
+                    data=[{"a/b":entry(None,kind="dir")},[],[]]
+                else:
+                    data=[{"a/b/file":entry(1)},[],[]]
+                return subprocess.CompletedProcess(cmd,0,json.dumps(data),"")
+            with patch("reconcile.subprocess.run",side_effect=fake_run):
+                items,errors,ignored=reconcile.scan_bounded(root)
+            self.assertEqual(set(items),{"a","a/b","a/b/file"})
+            self.assertEqual(errors,[])
+
+    def test_bounded_timeout_gap(self):
+        with tempfile.TemporaryDirectory() as t:
+            root=Path(t)
+            with patch("reconcile.subprocess.run",side_effect=subprocess.TimeoutExpired("worker",1)):
+                items,errors,ignored=reconcile.scan_bounded(root)
+            self.assertEqual(items,{})
+            self.assertEqual(errors[0]["path"],".")
+
     def test_recovery_rejects_snapshot_and_overwrite(self):
         with tempfile.TemporaryDirectory() as t:
             p=Path(t);a=p/"audit";a.mkdir();(a/"summary.json").write_text(json.dumps({"incomplete_or_snapshot":True}))

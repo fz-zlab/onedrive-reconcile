@@ -2,6 +2,7 @@
 """Read-only OneDrive/local inventory audit; no sync, move, or delete commands."""
 import argparse
 import csv
+import concurrent.futures
 import hashlib
 import json
 import os
@@ -13,12 +14,16 @@ import unicodedata
 from collections import defaultdict, Counter
 from datetime import datetime, timezone
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
+DATALESS = 0x40000000  # macOS SF_DATALESS File Provider flag
+
+def excluded(p):
+    return p.split("/")[0] == "Personal Vault"
 
 def valid_path(p):
     if not isinstance(p, str) or not p or p.startswith("/") or any(
         x in ("", ".", "..") for x in p.split("/")
-    ) or "\x00" in p:
+    ) or "\x00" in p or (len(p)>2 and p[1]==":" and p[2] in "/\\"):
         raise ValueError("Invalid relative path in inventory")
     return p
 
@@ -74,42 +79,119 @@ def hashes(path, allowed):
             raise OSError("File changed during hash")
         return {n: h.hexdigest() for n, h in hs.items()}, after
 
-def scan_local(root, content=False):
+def scan_local(root, content=False, hydrate=False, base=None, shallow=False):
+    """Scan metadata without following links or opening dataless files by default."""
     items, errors, ignored = {}, [], []
-    if not root.is_dir() or root.is_symlink():
-        raise ValueError("Local root must be a real directory")
-    def err(e):
-        errors.append({"path": str(getattr(e, "filename", "")), "error": str(e)})
-    for base, dirs, files in os.walk(root, followlinks=False, onerror=err):
-        for name in dirs + files:
-            p = Path(base) / name
+    base = root if base is None else base
+    def err(path, stage, e):
+        errors.append({"path": path, "stage": stage, "error": str(e)})
+    pending = [base]
+    while pending:
+        directory = pending.pop()
+        prefix = directory.relative_to(root).as_posix()
+        try:
+            info = directory.lstat()
+            if not stat.S_ISDIR(info.st_mode):
+                raise OSError("Not a real directory")
+            with os.scandir(directory) as it:
+                entries = list(it)
+        except OSError as e:
+            err(prefix, "enumerate", e)
+            continue
+        for ent in entries:
+            p = Path(ent.path)
             rel = p.relative_to(root).as_posix()
+            if excluded(rel):
+                ignored.append({"path": rel, "reason": "Personal Vault excluded"})
+                continue
             try:
-                s = p.lstat()
-                if stat.S_ISLNK(s.st_mode) or not (stat.S_ISDIR(s.st_mode) or stat.S_ISREG(s.st_mode)):
+                valid_path(rel)
+                st = ent.stat(follow_symlinks=False)
+                if stat.S_ISLNK(st.st_mode) or not (stat.S_ISDIR(st.st_mode) or stat.S_ISREG(st.st_mode)):
                     ignored.append({"path": rel, "reason": "symlink or non-regular object"})
-                    if name in dirs:
-                        dirs.remove(name)
                     continue
-                if name == ".DS_Store" and stat.S_ISREG(s.st_mode):
+                isdir = stat.S_ISDIR(st.st_mode)
+                if ent.name == ".DS_Store" and not isdir:
                     ignored.append({"path": rel, "reason": "Finder metadata"})
                     continue
-                entry = {"kind": "dir" if stat.S_ISDIR(s.st_mode) else "file",
-                         "size": None if stat.S_ISDIR(s.st_mode) else s.st_size,
-                         "mtime_ns": s.st_mtime_ns, "hashes": {}}
-                if content and entry["kind"] == "file":
+                flags = getattr(st, "st_flags", 0)
+                placeholder = not isdir and bool(flags & DATALESS)
+                entry = {"kind": "dir" if isdir else "file",
+                         "size": None if isdir else st.st_size,
+                         "mtime_ns": st.st_mtime_ns, "hashes": {},
+                         "stat_flags": flags, "placeholder": placeholder}
+                if isdir and not shallow:
+                    pending.append(p)
+                elif content and not isdir and (hydrate or not placeholder):
                     try:
                         entry["hashes"], after = hashes(p, ("sha256", "sha1", "md5", "quickxor"))
-                        if (s.st_size, s.st_ino, s.st_mtime_ns, s.st_ctime_ns) != (
+                        if (st.st_size, st.st_ino, st.st_mtime_ns, st.st_ctime_ns) != (
                             after.st_size, after.st_ino, after.st_mtime_ns, after.st_ctime_ns):
                             raise OSError("File changed since inventory")
+                        entry["placeholder"] = bool(getattr(after, "st_flags", 0) & DATALESS)
                     except OSError as e:
                         entry["hashes"] = {}
-                        err(e)
+                        err(rel, "hash", e)
                 put(items, rel, entry)
-            except OSError as e:
-                err(e)
+            except (OSError, ValueError) as e:
+                err(rel, "stat", e)
     return items, errors, ignored
+
+def scan_bounded(root, content=False, hydrate=False, timeout=120, workers=4, split_depth=4):
+    """A stalled File Provider directory cannot block the entire scan forever.
+
+    Start with a shallow root scan. Run recursive subtree workers with hard
+    timeouts. On timeout, discard incomplete worker output, enumerate that
+    subtree shallowly, and subdivide until the explicit depth limit.
+    """
+    worker = Path(__file__).with_name("scanner.py")
+    items, errors, ignored = {}, [], []
+    def run(base, shallow):
+        cmd = [sys.executable, str(worker), str(root), str(base),
+               str(int(content)), str(int(hydrate)), str(int(shallow))]
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+            if proc.returncode:
+                raise RuntimeError(proc.stderr[-1000:] or "worker failed")
+            a,b,c = json.loads(proc.stdout)
+            return (a,b,c), None
+        except (subprocess.TimeoutExpired, OSError, RuntimeError, ValueError) as e:
+            return None, {"path":base.relative_to(root).as_posix(),
+                          "stage":"enumerate", "error":type(e).__name__ + ": worker incomplete"}
+    def merge(result):
+        a,b,c = result
+        for p,e in a.items():
+            put(items,p,e)
+        errors.extend(b)
+        ignored.extend(c)
+        return [root/p for p,e in a.items() if e["kind"]=="dir"]
+    first, failure = run(root, True)
+    if failure:
+        return items,[failure],ignored
+    tasks = [(p,0) for p in merge(first)]
+    def work(task):
+        base,depth = task
+        result,failure = run(base,False)
+        if not failure:
+            return result, None, []
+        result,shallow_failure = run(base,True)
+        if shallow_failure:
+            return None,shallow_failure,[]
+        if depth >= split_depth:
+            return result,failure,[]
+        children = [(root/p,depth+1) for p,e in result[0].items() if e["kind"]=="dir"]
+        return result,None,children
+    with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+        while tasks:
+            next_tasks = []
+            for result,failure,children in pool.map(work,tasks):
+                if result:
+                    merge(result)
+                if failure:
+                    errors.append(failure)
+                next_tasks.extend(children)
+            tasks = next_tasks
+    return items,errors,ignored
 
 def run_rclone(args):
     # No shell and no credentials passed on command line. rclone handles OAuth.
@@ -124,6 +206,8 @@ def cloud_json(data):
     items = {}
     for x in data:
         p = valid_path(x["Path"])
+        if excluded(p):
+            continue
         if x.get("IsDir") is True:
             kind, size = "dir", None
         elif x.get("IsDir") is False:
@@ -138,49 +222,64 @@ def cloud_json(data):
         put(items, p, {"kind":kind,"size":size,"hashes":hs,"mtime":x.get("ModTime"),"id":x.get("ID")})
     return items
 
-def cloud_tsv(path):
-    """Historical format: relative_path + logical_size or cloud_logical_size."""
+def cloud_tsv(path, headerless=False):
+    """Strict legacy TSV importer, accepting original headerless two-column form."""
     items = {}
+    seen = set()
     with open(path, encoding="utf-8-sig", newline="") as f:
-        r = csv.DictReader(f, delimiter="\t")
-        if not r.fieldnames or "relative_path" not in r.fieldnames:
-            raise ValueError("TSV needs relative_path")
-        col = "cloud_logical_size" if "cloud_logical_size" in r.fieldnames else "logical_size"
-        if col not in r.fieldnames:
-            raise ValueError("TSV needs logical_size or cloud_logical_size")
+        r = csv.reader(f, delimiter="\t", strict=True)
+        if headerless:
+            width, pi, si = 2, 0, 1
+        else:
+            header = next(r, None)
+            if not header or len(set(header)) != len(header) or "relative_path" not in header:
+                raise ValueError("TSV needs unique headers including relative_path (or --legacy-headerless)")
+            col = "cloud_logical_size" if "cloud_logical_size" in header else "logical_size"
+            if col not in header:
+                raise ValueError("TSV needs logical_size or cloud_logical_size")
+            width,pi,si=len(header),header.index("relative_path"),header.index(col)
         for row in r:
-            if row[col] == "":
+            if len(row)!=width:
+                raise ValueError("Malformed TSV field count")
+            p = valid_path(row[pi])
+            if p in seen:
+                raise ValueError("Duplicate exact TSV path: " + repr(p))
+            seen.add(p)
+            if row[si]=="" and not headerless and col=="cloud_logical_size":
                 continue
-            n = int(row[col])
-            if n < 0:
-                raise ValueError("Negative logical size")
-            p = valid_path(row["relative_path"])
-            if PurePosixPath(p).name == ".DS_Store":
+            if not row[si].isascii() or not row[si].isdigit():
+                raise ValueError("Invalid nonnegative logical size")
+            if excluded(p) or PurePosixPath(p).name==".DS_Store":
                 continue
-            put(items,p,{"kind":"file","size":n,"hashes":{}})
+            put(items,p,{"kind":"file","size":int(row[si]),"hashes":{}})
     return items
 
-def compare(local, cloud, incomplete=False, files_only=False):
+def compare(local, cloud, incomplete=False, files_only=False, local_gaps=None, snapshot=False):
     if files_only:
         local = {p:x for p,x in local.items() if x["kind"]=="file"}
     groups = defaultdict(set)
     for p in local.keys() | cloud.keys():
         groups[norm(p)].add(p)
+    gap_keys = {norm(g) for g in local_gaps or []}
+    def covered_by_gap(p):
+        pieces=norm(p).split("/")
+        return "" in gap_keys or "." in gap_keys or any("/".join(pieces[:i]) in gap_keys for i in range(1,len(pieces)+1))
     rows = []
     for p in sorted(local.keys() | cloud.keys()):
         l, c = local.get(p), cloud.get(p)
         collisions = sorted(groups[norm(p)])
         match = ""
-        if len(collisions) > 1:
-            status = "name_collision_or_normalization"
-        elif l is None:
-            status = "uncertain_cloud_only" if incomplete else "cloud_only"
+        if l is None:
+            uncertain = snapshot or (incomplete if local_gaps is None else covered_by_gap(p))
+            status = "uncertain_cloud_only" if uncertain else "cloud_only"
         elif c is None:
-            status = "uncertain_local_only" if incomplete else "local_only"
+            status = "uncertain_local_only" if snapshot or (local_gaps is None and incomplete) else "local_only"
         elif l["kind"] != c["kind"]:
             status = "type_conflict"
         elif l["kind"] == "dir":
             status = "directory_present"
+        elif l.get("placeholder") and not l["hashes"]:
+            status = "local_placeholder_unverified"
         elif l["size"] != c["size"]:
             status = "size_conflict"
         else:
@@ -190,19 +289,26 @@ def compare(local, cloud, incomplete=False, files_only=False):
                 status = "hash_match" if all(l["hashes"][h]==c["hashes"][h] for h in common) else "hash_conflict"
             else:
                 status = "same_size_unverified"
-        rows.append({"relative_path":p,"classification":status,"local_logical_size":l["size"] if l else None,
+        exact_status = status
+        if len(collisions) > 1:
+            status = "name_collision_or_normalization"
+        elif l and l.get("placeholder") and c is None and status=="local_only":
+            status = "local_placeholder_only"
+        rows.append({"relative_path":p,"classification":status,"exact_path_classification":exact_status,
+                     "local_placeholder":bool(l and l.get("placeholder")),"local_logical_size":l["size"] if l else None,
                      "cloud_logical_size":c["size"] if c else None,"compared_hashes":match,
                      "name_variants":json.dumps(collisions,ensure_ascii=True) if len(collisions)>1 else ""})
     assert len(rows) == len(local.keys() | cloud.keys())
     return rows
 
-def path_issues(items, threshold):
+def path_issues(items, threshold, root=None):
     for p in sorted(items):
         # Count decoded UTF-16 code units and UTF-8 component bytes separately.
         units = len(p.encode("utf-16-le",errors="surrogatepass"))//2
         max_component = max(len(os.fsencode(c)) for c in p.split("/"))
-        if units >= threshold or max_component > 255:
-            yield {"relative_path":p,"utf16_units":units,"max_component_bytes":max_component}
+        absolute_bytes = len(os.fsencode(str(root/p))) if root else None
+        if units >= threshold or max_component > 255 or (absolute_bytes is not None and absolute_bytes >= 1024):
+            yield {"relative_path":p,"utf16_units":units,"max_component_bytes":max_component,"local_absolute_bytes":absolute_bytes}
 
 def write_tsv(path, rows, columns):
     with path.open("x", encoding="utf-8", newline="") as f:
@@ -220,14 +326,17 @@ def audit(args):
     if raw_root.is_symlink():
         raise ValueError("Specify actual sync root, not a symlink")
     root = raw_root.resolve(strict=True)
-    out = Path(args.out).expanduser().resolve()
+    raw_out = Path(args.out).expanduser()
+    if raw_out.exists() or raw_out.is_symlink():
+        raise ValueError("Report directory must not exist")
+    out = raw_out.resolve()
     if out == root or root in out.parents or out == Path.cwd().resolve() or Path.cwd().resolve() in out.parents:
         raise ValueError("Reports must be outside the scanned folder and current working directory")
     start = datetime.now(timezone.utc).isoformat()
     if args.remote:
         if ":" not in args.remote or args.remote.startswith("-"):
             raise ValueError("Use an rclone remote, e.g. onedrive:")
-        cloud = cloud_json(json.loads(run_rclone(["lsjson", args.remote, "--recursive", "--hash"])))
+        cloud = cloud_json(json.loads(run_rclone(["lsjson", args.remote, "--recursive", "--hash", "--exclude", "/Personal Vault/**", "--exclude", "/Personal Vault"])))
         files_only = False
         source = "live rclone listing"
     elif args.cloud_json:
@@ -235,15 +344,22 @@ def audit(args):
         files_only = args.files_only
         source = "user-supplied JSON snapshot (completeness not independently verified)"
     else:
-        cloud = cloud_tsv(args.cloud_tsv)
+        cloud = cloud_tsv(args.cloud_tsv, args.legacy_headerless)
         files_only = True
         source = "historical TSV (completeness not independently verified)"
-    local, errors, ignored = scan_local(root, args.hash_local)
+    file_count = sum(x["kind"]=="file" for x in cloud.values())
+    if args.expected_cloud_files is not None and file_count != args.expected_cloud_files:
+        raise ValueError(f"Cloud count mismatch: expected {args.expected_cloud_files}, observed {file_count}")
+    if not cloud and not args.allow_empty_cloud:
+        raise ValueError("Empty cloud inventory; verify account/scope or explicitly allow empty")
+    local, errors, ignored = scan_bounded(root,args.hash_local,args.hydrate_placeholders,args.scan_timeout,args.workers,args.split_depth)
+    baseline = cloud_tsv(args.baseline_tsv) if args.baseline_tsv else None
     # Run output is created only once. No output inside a sync root/repo.
     out.mkdir(mode=0o700, parents=False, exist_ok=False)
-    incomplete = bool(errors or any(x["reason"] != "Finder metadata" for x in ignored) or not args.remote)
-    rows = compare(local,cloud,incomplete,files_only)
-    columns = ["relative_path","classification","local_logical_size","cloud_logical_size","compared_hashes","name_variants"]
+    gaps = [x["path"] for x in errors if x.get("stage")!="hash"] + [x["path"] for x in ignored if x["reason"]=="symlink or non-regular object"]
+    incomplete = bool(errors or gaps or not args.remote or not local and not args.allow_empty_local)
+    rows = compare(local,cloud,incomplete,files_only,gaps if local or args.allow_empty_local else ["."] ,not args.remote)
+    columns = ["relative_path","classification","exact_path_classification","local_logical_size","cloud_logical_size","local_placeholder","compared_hashes","name_variants"]
     write_tsv(out/"reconciliation.tsv",rows,columns)
     write_tsv(out/"discrepancies.tsv",(r for r in rows if r["classification"] not in ("hash_match","directory_present","same_size_unverified")),columns)
     write_tsv(out/"unverified.tsv",(r for r in rows if r["classification"]=="same_size_unverified"),columns)
@@ -251,7 +367,18 @@ def audit(args):
     write_json(out/"cloud-inventory.json",cloud)
     write_json(out/"scan-errors.json",errors)
     write_json(out/"ignored.json",ignored)
-    write_tsv(out/"long-paths.tsv",path_issues(local.keys() | cloud.keys(),args.path_threshold),["relative_path","utf16_units","max_component_bytes"])
+    write_tsv(out/"long-paths.tsv",path_issues(local.keys() | cloud.keys(),args.path_threshold,root),["relative_path","utf16_units","max_component_bytes","local_absolute_bytes"])
+    write_tsv(out/"name-variants.tsv",(r for r in rows if r["name_variants"]),columns)
+    write_tsv(out/"placeholders.tsv",(r for r in rows if r["local_placeholder"]),columns)
+    write_tsv(out/"scan-gaps.tsv",({"relative_path":g} for g in sorted(set(gaps))),["relative_path"])
+    if baseline is not None:
+        current = {p:e for p,e in cloud.items() if e["kind"]=="file"}
+        delta = []
+        for p in sorted(baseline.keys() | current.keys()):
+            a,b=baseline.get(p),current.get(p)
+            status = "new" if a is None else "missing_now" if b is None else "size_changed" if a["size"]!=b["size"] else "same_size_unverified"
+            delta.append({"relative_path":p,"baseline_size":a["size"] if a else None,"current_size":b["size"] if b else None,"classification":status})
+        write_tsv(out/"baseline-delta.tsv",delta,["relative_path","baseline_size","current_size","classification"])
     duplicate_rows = []
     for side, entries in (("local",local),("cloud",cloud)):
         groups = defaultdict(list)
@@ -267,10 +394,17 @@ def audit(args):
                     duplicate_rows.append({"side":side,"hash_type":h,"hash":digest,"size":size,"relative_path":p})
     write_tsv(out/"duplicate-candidates.tsv",duplicate_rows,["side","hash_type","hash","size","relative_path"])
     summary = {"version":VERSION,"started":start,"finished":datetime.now(timezone.utc).isoformat(),"cloud_source":source,
-               "local_root":str(root),"remote":args.remote,"local_entries":len(local),"cloud_entries":len(cloud),"scan_errors":len(errors),"ignored":len(ignored),
-               "incomplete_or_snapshot":incomplete,"hashing_enabled":args.hash_local,"classifications":dict(Counter(r["classification"] for r in rows)),
+               "local_root":str(root),"remote":args.remote,"local_entries":len(local),"local_files":sum(e["kind"]=="file" for e in local.values()),"cloud_entries":len(cloud),"scan_errors":len(errors),"ignored":len(ignored),
+               "incomplete_or_snapshot":incomplete,"hashing_enabled":args.hash_local,"hydrate_placeholders":args.hydrate_placeholders,"excluded_scope":["Personal Vault",".DS_Store"],"cloud_files":file_count,"local_placeholders":sum(e.get("placeholder",False) for e in local.values()),"classifications":dict(Counter(r["classification"] for r in rows)),
                "warning":"Live enumeration is not an atomic snapshot. Same size is not proof of equal content."}
     write_json(out/"summary.json",summary)
+    # Completion marker is intentionally distinct from equality, and absent if a
+    # local scan/hash was incomplete or source was merely a snapshot.
+    if not incomplete:
+        with (out/"RECONCILIATION-COMPLETE.txt").open("x",encoding="utf-8") as f:
+            f.write("Observed live inventory scan and output invariants complete; review summary for differences.\n")
+            f.flush()
+            os.fsync(f.fileno())
     print(json.dumps(summary,indent=2))
     return 2 if incomplete or any(r["classification"] not in ("directory_present","hash_match") for r in rows) else 0
 
@@ -282,14 +416,27 @@ def main(argv=None):
     g.add_argument("--remote",help="configured rclone OneDrive remote and matching folder")
     g.add_argument("--cloud-json",help="rclone lsjson snapshot")
     g.add_argument("--cloud-tsv",help="previous relative_path/logical_size inventory")
+    parser.add_argument("--legacy-headerless",action="store_true",help="old two-column cloud TSV without header")
+    parser.add_argument("--baseline-tsv",help="historical TSV to compare with current cloud inventory")
+    parser.add_argument("--expected-cloud-files",type=int,help="fail if in-scope cloud file count differs")
+    parser.add_argument("--allow-empty-local",action="store_true",help="explicitly accept empty local scope")
+    parser.add_argument("--allow-empty-cloud",action="store_true",help="explicitly permit an empty cloud listing")
+    parser.add_argument("--scan-timeout",type=float,default=120,help="seconds per bounded scan worker")
+    parser.add_argument("--workers",type=int,default=4,help="number of concurrent subtree workers")
+    parser.add_argument("--split-depth",type=int,default=4,help="maximum fallback subtree subdivisions")
     parser.add_argument("--files-only",action="store_true",help="JSON snapshot omitted folders")
     parser.add_argument("--out",required=True,help="new private report directory outside source and repo")
-    parser.add_argument("--hash-local",action="store_true",help="read file bytes (can hydrate cloud-only placeholders and consume significant disk/network)")
+    parser.add_argument("--hash-local",action="store_true",help="read available files; known macOS placeholders skipped")
+    parser.add_argument("--hydrate-placeholders",action="store_true",help="with --hash-local, also attempt known dataless files (may download them)")
     parser.add_argument("--path-threshold",type=int,default=350,help="warning threshold, not a definitive provider limit")
     args=parser.parse_args(argv)
     try:
-        if args.path_threshold < 1:
-            raise ValueError("Path threshold must be positive")
+        if args.path_threshold < 1 or args.scan_timeout <= 0 or not 1<=args.workers<=16 or args.split_depth<0:
+            raise ValueError("Invalid scan limits")
+        if args.hydrate_placeholders and not args.hash_local:
+            raise ValueError("--hydrate-placeholders requires --hash-local")
+        if args.legacy_headerless and not args.cloud_tsv:
+            raise ValueError("--legacy-headerless requires --cloud-tsv")
         return audit(args)
     except (OSError,ValueError,RuntimeError,KeyError,TypeError) as e:
         print("Audit failed (do not treat partial results as complete): "+str(e),file=sys.stderr)

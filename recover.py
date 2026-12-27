@@ -25,7 +25,7 @@ def main():
             raise ValueError("Incorrect remote")
         audit = Path(args.audit).expanduser().resolve(strict=True)
         summary = json.loads((audit/"summary.json").read_text())
-        if summary["incomplete_or_snapshot"] or summary["cloud_source"] != "live rclone listing":
+        if summary["incomplete_or_snapshot"] or summary["cloud_source"] != "live rclone listing" or not (audit/"RECONCILIATION-COMPLETE.txt").is_file():
             raise ValueError("Recovery requires complete live audit")
         if summary.get("remote") != args.remote:
             raise ValueError("Remote differs from audited root")
@@ -38,7 +38,10 @@ def main():
         expected = {k:v for k,v in entry["hashes"].items() if k in SUPPORTED}
         if not expected:
             raise ValueError("No provider hash available; manual recovery required")
-        staging = Path(args.staging).expanduser().resolve()
+        raw_staging = Path(args.staging).expanduser()
+        if raw_staging.exists() or raw_staging.is_symlink():
+            raise ValueError("Staging directory must not exist")
+        staging = raw_staging.resolve()
         root = Path(summary["local_root"])
         if staging==root or root in staging.parents or staging==audit or audit in staging.parents or (Path.cwd().resolve() in staging.parents):
             raise ValueError("Staging must be outside sync root, audit and repository")
