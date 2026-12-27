@@ -12,11 +12,12 @@ import subprocess
 import sys
 import time
 from progress import Progress
+from cloud_strategy import choose_strategy, validate_delta_tree
 import unicodedata
 from collections import defaultdict, Counter
 from datetime import datetime, timezone
 
-VERSION = "1.2.0"
+VERSION = "1.3.0"
 DATALESS = 0x40000000  # macOS SF_DATALESS File Provider flag
 
 def excluded(p):
@@ -221,7 +222,7 @@ def scan_bounded(root, content=False, hydrate=False, timeout=120, workers=4, spl
             tasks = next_tasks
     return items,errors,ignored
 
-def stream_cloud_listing(command, out, progress):
+def stream_cloud_listing(command, out, progress, validator=None, method=None):
     """Persist the actual listing incrementally; only certify a valid success.
 
     rclone lsjson emits a JSON array with one entry per line. Count parsed
@@ -234,6 +235,7 @@ def stream_cloud_listing(command, out, progress):
     last_sync = time.monotonic()
     records_since_sync = 0
     started = datetime.now(timezone.utc).isoformat()
+    started_clock = time.monotonic()
     with partial.open("xb",buffering=0) as raw, (out/"rclone-stderr.log").open("xb") as stderr:
         proc = subprocess.Popen(command,stdout=subprocess.PIPE,stderr=stderr)
         try:
@@ -279,6 +281,10 @@ def stream_cloud_listing(command, out, progress):
     if not isinstance(data,list) or len(data)!=files+dirs:
         raise ValueError("Cloud record-count invariant failed")
     items = cloud_json(data)
+    enumeration_seconds = time.monotonic()-started_clock
+    if validator:
+        validator(items)
+    validation_seconds = time.monotonic()-started_clock-enumeration_seconds
     final = out/"cloud-listing.json"
     # New report directory, never replace an existing completed checkpoint.
     if final.exists() or final.is_symlink():
@@ -288,9 +294,34 @@ def stream_cloud_listing(command, out, progress):
         "status":"complete","started":started,"finished":datetime.now(timezone.utc).isoformat(),
         "raw_files":files,"raw_dirs":dirs,"in_scope_entries":len(items),
         "sha256":digest.hexdigest(),"remote":command[2] if len(command)>2 else None,
+        "listing_method":method,"duration_seconds":round(time.monotonic()-started_clock,1),
+        "enumeration_seconds":round(enumeration_seconds,2),"validation_seconds":round(validation_seconds,2),
+        "raw_entries_per_second":round((files+dirs)/max(enumeration_seconds,0.001),2),
         "note":"Complete successful listing, not an atomic or continuously current snapshot."
     })
     return items
+
+def check_delta_root(items, strategy, out, progress):
+    progress.phase("validate_delta_root")
+    # One bounded, nonrecursive, independent request. No parallel calls to
+    # Microsoft's API or automatic repeat on a throttled/failed check.
+    checks = out/"root-validation"
+    checks.mkdir(mode=0o700)
+    raw = checks/"root-listing.json"
+    with raw.open("xb") as stdout, (checks/"rclone-stderr.log").open("xb") as stderr:
+        try:
+            proc = subprocess.run(strategy["root_check"],stdout=stdout,stderr=stderr,timeout=180)
+        except subprocess.TimeoutExpired as e:
+            raise RuntimeError("Independent root verification timed out; delta listing not certified") from e
+        if proc.returncode:
+            raise RuntimeError("Independent root verification failed; delta listing not certified")
+    with raw.open(encoding="utf-8") as f:
+        direct = cloud_json(json.load(f))
+    receipt = validate_delta_tree(items,direct)
+    write_json(checks/"result.json",receipt)
+    if receipt["status"]!="passed":
+        raise ValueError("Delta listing disagrees with independent root/tree check; inspect root-validation/result.json and use walk if needed")
+
 
 def load_cloud_checkpoint(path):
     if ".partial." in path.name:
@@ -465,12 +496,17 @@ def audit(args):
 
 def audit_into(args,root,out,progress):
     start = datetime.now(timezone.utc).isoformat()
+    strategy = None
     if args.remote:
         if ":" not in args.remote or args.remote.startswith("-"):
             raise ValueError("Use an rclone remote, e.g. onedrive:")
+        progress.phase("cloud_strategy")
+        strategy = choose_strategy(args.remote,args.cloud_list_mode,args.cloud_debug)
+        write_json(out/"cloud-strategy.json",strategy)
+        print("Cloud listing method:",strategy["selected"],"("+strategy["reason"]+")",flush=True)
         progress.phase("cloud_listing")
-        cloud = stream_cloud_listing(["rclone","lsjson",args.remote,"--recursive","--hash",
-                                      "--exclude","/Personal Vault/**","--exclude","/Personal Vault"],out,progress)
+        validator = (lambda items: check_delta_root(items,strategy,out,progress)) if strategy["selected"]=="delta" else None
+        cloud = stream_cloud_listing(strategy["listing"],out,progress,validator,strategy["selected"])
         files_only = False
         source = "live rclone listing"
     elif args.cloud_json:
@@ -535,7 +571,7 @@ def audit_into(args,root,out,progress):
                 for p in sorted(paths):
                     duplicate_rows.append({"side":side,"hash_type":h,"hash":digest,"size":size,"relative_path":p})
     write_tsv(out/"duplicate-candidates.tsv",duplicate_rows,["side","hash_type","hash","size","relative_path"])
-    summary = {"version":VERSION,"started":start,"finished":datetime.now(timezone.utc).isoformat(),"cloud_source":source,
+    summary = {"version":VERSION,"started":start,"finished":datetime.now(timezone.utc).isoformat(),"cloud_source":source,"cloud_listing_method":strategy["selected"] if strategy else "snapshot",
                "local_root":str(root),"remote":args.remote,"local_entries":len(local),"local_files":sum(e["kind"]=="file" for e in local.values()),"cloud_entries":len(cloud),"scan_errors":len(errors),"ignored":len(ignored),
                "incomplete_or_snapshot":incomplete,"hashing_enabled":args.hash_local,"hydrate_placeholders":args.hydrate_placeholders,"excluded_scope":["Personal Vault",".DS_Store"],"cloud_files":file_count,"local_placeholders":sum(e.get("placeholder",False) for e in local.values()),"classifications":dict(Counter(r["classification"] for r in rows)),
                "warning":"Live enumeration is not an atomic snapshot. Same size is not proof of equal content."}
@@ -572,12 +608,16 @@ def main(argv=None):
     parser.add_argument("--out",required=True,help="new private report directory outside source and repo")
     parser.add_argument("--hash-local",action="store_true",help="read available files; known macOS placeholders skipped")
     parser.add_argument("--hydrate-placeholders",action="store_true",help="with --hash-local, also attempt known dataless files (may download them)")
+    parser.add_argument("--cloud-list-mode",choices=["auto","delta","walk"],default="auto",help="auto uses supported OneDrive root delta; walk uses conventional traversal")
+    parser.add_argument("--cloud-debug",action="store_true",help="private rclone diagnostic logging (may include filenames)")
     parser.add_argument("--progress-interval",type=float,default=15,help="seconds between progress heartbeats")
     parser.add_argument("--path-threshold",type=int,default=350,help="warning threshold, not a definitive provider limit")
     args=parser.parse_args(argv)
     try:
         if args.path_threshold < 1 or args.scan_timeout <= 0 or args.progress_interval <= 0 or not 1<=args.workers<=16 or args.split_depth<0:
             raise ValueError("Invalid scan limits")
+        if not args.remote and (args.cloud_list_mode!="auto" or args.cloud_debug):
+            raise ValueError("Cloud listing options require a live remote")
         if args.hydrate_placeholders and not args.hash_local:
             raise ValueError("--hydrate-placeholders requires --hash-local")
         if args.legacy_headerless and not args.cloud_tsv:

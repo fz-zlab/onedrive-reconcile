@@ -50,6 +50,8 @@ def main(argv=None):
     parser.add_argument("--baseline-count", type=int, help="find completed historical baseline with this cloud file count")
     parser.add_argument("--scan-timeout", type=float, default=180)
     parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument("--cloud-list-mode",choices=["auto","delta","walk"],default="auto")
+    parser.add_argument("--cloud-debug",action="store_true")
     parser.add_argument("--progress-interval",type=float,default=15)
     args = parser.parse_args(argv)
     try:
@@ -78,8 +80,12 @@ def main(argv=None):
                "--scan-timeout",str(args.scan_timeout),"--workers",str(args.workers),
                "--progress-interval",str(args.progress_interval)]
         if args.remote:
-            cmd.extend(["--remote",args.remote])
+            cmd.extend(["--remote",args.remote,"--cloud-list-mode",args.cloud_list_mode])
+            if args.cloud_debug:
+                cmd.append("--cloud-debug")
         else:
+            if args.cloud_list_mode!="auto" or args.cloud_debug:
+                raise ValueError("Cloud listing options require a live remote")
             checkpoint = args.cloud_json.expanduser().resolve(strict=True)
             if volume not in checkpoint.parents or checkpoint.stat().st_dev != volume.stat().st_dev:
                 raise ValueError("Cloud snapshot must be on selected SSD")

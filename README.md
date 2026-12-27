@@ -2,7 +2,7 @@
 
 Independent, read-only comparison of a local OneDrive folder and the online drive. A green sync indicator is not proof that the two file inventories agree.
 
-## Quick start (macOS) — v1.2
+## Quick start (macOS) — v1.3
 
 Requirements: Python 3.10+ and [rclone](https://rclone.org/) (only needed for live cloud listings and staged recovery). Configure a OneDrive remote once with `rclone config`. Choose the intended Microsoft account and drive, and verify the remote and its folder correspond to your local sync root. Prefer read-only OAuth scopes where your rclone version/account permits; the utility itself never uploads, syncs or deletes remote files.
 
@@ -89,6 +89,42 @@ previous snapshot, **not a fresh live audit**; one-sided entries are marked
 uncertain, and no recovery/completion authorization is issued. To certify
 current cloud state, run a fresh live listing. Never pull new code into a
 repository while an older audit is still running from it.
+
+## Faster online inventory (v1.3)
+
+OneDrive's ordinary recursive listing can require a separate paginated
+request sequence for each directory. For a large drive, use the provider's
+[delta listing](https://rclone.org/onedrive/#onedrive-delta) with
+`--onedrive-delta --fast-list` when supported. It typically reduces API
+transactions; it can use more RAM and does not eliminate Microsoft
+[throttling](https://learn.microsoft.com/en-us/graph/throttling).
+
+The runner uses `--cloud-list-mode auto` by default. It detects the local
+rclone version, remote backend and delta flag without remote requests, selects
+delta for an eligible root remote, and otherwise preserves conventional
+enumeration. It does not install or upgrade rclone or change its settings.
+A remote configured internally to point to a subfolder may still be slower.
+Use `--cloud-list-mode walk` for a conventional listing or `--cloud-list-mode
+delta` to require supported delta mode. An unsupported explicit request fails
+rather than silently ignoring the flag. Check compatibility with
+`rclone version` and `rclone help backend onedrive`.
+
+Provider hashes remain enabled. Before accepting a delta checkpoint, a
+separate nonrecursive listing verifies the root entries, and the delta tree's
+parent directories are checked. Failure preserves the partial listing and
+prevents certification; rerun with walk only after investigating. This is not
+proof of all deeper descendants: independently verify unexpected absences
+before acting. Concurrent edits may invalidate the check.
+
+The audit saves its mode/version in `cloud-strategy.json`, results of the
+independent check under `root-validation/`, and enumeration time, validation
+time, and observed average entry rate in `cloud-listing-complete.json`.
+Use `--cloud-debug` for private diagnostic logs (may contain filenames).
+No raw logs, inventories or credentials should be committed. The delta flag
+requests a fresh whole-drive listing, not an incremental change-only audit;
+no provider delta token is persisted. A previously completed checkpoint can
+still be reused offline as described below. Actual speed depends on drive
+size, throttling, scope, server responses and rclone version.
 
 ## Reuse older inventory snapshots
 
