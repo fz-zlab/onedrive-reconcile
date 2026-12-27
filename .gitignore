@@ -12,3 +12,6 @@ audit*/
 staging*/
 .DS_Store
 Audit-*/
+*.jsonl
+*.log
+*.json.tmp

@@ -43,11 +43,14 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--ssd", required=True, help="mounted external volume root")
     parser.add_argument("--local", default=str(Path.home()/"Library/CloudStorage/OneDrive-Personal"))
-    parser.add_argument("--remote", required=True, help="matching configured read-only rclone remote")
+    source = parser.add_mutually_exclusive_group(required=True)
+    source.add_argument("--remote", help="matching configured read-only rclone remote")
+    source.add_argument("--cloud-json", type=Path, help="previous completed cloud snapshot on SSD; not a fresh live listing")
     parser.add_argument("--baseline", type=Path, help="completed historical reconciliation.tsv; optional")
     parser.add_argument("--baseline-count", type=int, help="find completed historical baseline with this cloud file count")
     parser.add_argument("--scan-timeout", type=float, default=180)
     parser.add_argument("--workers", type=int, default=4)
+    parser.add_argument("--progress-interval",type=float,default=15)
     args = parser.parse_args(argv)
     try:
         volume = Path(args.ssd).expanduser().resolve(strict=True)
@@ -71,8 +74,16 @@ def main(argv=None):
                 raise ValueError("Baseline is not on the selected SSD")
         out = base/("Audit-"+datetime.now().strftime("%Y%m%d-%H%M%S-%f"))
         script = Path(__file__).resolve().with_name("reconcile.py")
-        cmd = [sys.executable,str(script),"--local",args.local,"--remote",args.remote,
-               "--out",str(out),"--scan-timeout",str(args.scan_timeout),"--workers",str(args.workers)]
+        cmd = [sys.executable,str(script),"--local",args.local,"--out",str(out),
+               "--scan-timeout",str(args.scan_timeout),"--workers",str(args.workers),
+               "--progress-interval",str(args.progress_interval)]
+        if args.remote:
+            cmd.extend(["--remote",args.remote])
+        else:
+            checkpoint = args.cloud_json.expanduser().resolve(strict=True)
+            if volume not in checkpoint.parents or checkpoint.stat().st_dev != volume.stat().st_dev:
+                raise ValueError("Cloud snapshot must be on selected SSD")
+            cmd.extend(["--cloud-json",str(checkpoint)])
         if baseline:
             cmd.extend(["--baseline-tsv",str(baseline)])
             print("Historical baseline:",baseline,flush=True)

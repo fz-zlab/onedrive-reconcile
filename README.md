@@ -2,7 +2,7 @@
 
 Independent, read-only comparison of a local OneDrive folder and the online drive. A green sync indicator is not proof that the two file inventories agree.
 
-## Quick start (macOS) — v1.1
+## Quick start (macOS) — v1.2
 
 Requirements: Python 3.10+ and [rclone](https://rclone.org/) (only needed for live cloud listings and staged recovery). Configure a OneDrive remote once with `rclone config`. Choose the intended Microsoft account and drive, and verify the remote and its folder correspond to your local sync root. Prefer read-only OAuth scopes where your rclone version/account permits; the utility itself never uploads, syncs or deletes remote files.
 
@@ -49,6 +49,47 @@ completion marker and are never edited. Exit code 2 means discrepancies or
 incomplete verification; review the reports instead of attempting automatic
 repair. The runner never resets OneDrive or modifies source files.
 
+## Live progress and inventory checkpoints (v1.2)
+
+Every run creates its private report directory before contacting OneDrive.
+A terminal heartbeat (default every 15 seconds, configurable with
+`--progress-interval N`) shows elapsed time, cloud file/directory counts,
+completed local subtree counts, errors, and seconds since observed progress.
+No records arriving does not necessarily mean rclone is stalled; Microsoft
+may be enumerating or throttling requests. No percentage or ETA is invented
+when the total is unknown.
+
+You can inspect `progress.json` from another terminal without interrupting
+the audit. All these files remain in the audit output directory:
+
+- `cloud-listing.partial.json`: incrementally saved raw rclone output.
+  It may be incomplete or invalid JSON; never use it as proof of absence.
+- `rclone-stderr.log`: private diagnostic log.
+- `cloud-listing.json` + `cloud-listing-complete.json`: the complete
+  raw listing and SHA-256/count receipt, written only after a successful
+  rclone exit and valid inventory.
+- `cloud-inventory.json`: normalized listing, saved before local scanning.
+- `local-checkpoints.jsonl`: results of completed local subtree tasks,
+  including errors; checkpointed as workers finish, not per individual file.
+- `local-inventory.json`: assembled local inventory, saved before comparison.
+
+If interrupted, keep the report directory. An incomplete cloud listing or
+partial local checkpoint is diagnostic only; it cannot be resumed as a
+verified live inventory. If the cloud phase finished, you can reuse the
+completed, checksum-verified cloud checkpoint to avoid repeating the online
+listing, for example:
+
+```sh
+bash run_onedrive_audit.sh --ssd "/Volumes/ExternalDrive" \
+  --cloud-json "/Volumes/ExternalDrive/OneDrive-Reconciliation/Audit-EXAMPLE/cloud-listing.json"
+```
+
+Add the same baseline options if desired. This is a comparison against a
+previous snapshot, **not a fresh live audit**; one-sided entries are marked
+uncertain, and no recovery/completion authorization is issued. To certify
+current cloud state, run a fresh live listing. Never pull new code into a
+repository while an older audit is still running from it.
+
 ## Reuse older inventory snapshots
 
 ```sh
@@ -90,4 +131,4 @@ It downloads only the chosen source, verifies it against the audit's size and pr
 
 ## Scope and limitations
 
-Version 1.1 incorporates methods from recovered historical reconciliation scripts, without publishing their account-specific paths or personal filenames: exact relative path and logical size, fail-closed absence classifications, separate normalization checks, dataless detection, bounded subprocess scanning with shallow fallback/subdivision, strict count validation, historical TSV import, a completion marker, and verified recovery staging. The older TSV format is supported. Live cloud listing and local walk are not simultaneous atomic snapshots; avoid editing files during the run and repeat it before decisions. The drive listing may omit inaccessible items or provider-specific content, version histories, recycle bins or shared items; audit only the intended matching scope. Symbolic links and nonregular objects are never followed, and the top-level Personal Vault and Finder .DS_Store files are excluded from comparison. Vault is deliberately outside the audit scope. On a concurrently changing filesystem, enumeration and placeholder status can race; repeat the audit before decisions. No automatic deletion, folder consolidation, rename, upload, or sync is implemented. This is an independent project, not a Microsoft product.
+Version 1.1 and later incorporate methods from recovered historical reconciliation scripts, without publishing their account-specific paths or personal filenames: exact relative path and logical size, fail-closed absence classifications, separate normalization checks, dataless detection, bounded subprocess scanning with shallow fallback/subdivision, strict count validation, historical TSV import, a completion marker, and verified recovery staging. The older TSV format is supported. Live cloud listing and local walk are not simultaneous atomic snapshots; avoid editing files during the run and repeat it before decisions. The drive listing may omit inaccessible items or provider-specific content, version histories, recycle bins or shared items; audit only the intended matching scope. Symbolic links and nonregular objects are never followed, and the top-level Personal Vault and Finder .DS_Store files are excluded from comparison. Vault is deliberately outside the audit scope. On a concurrently changing filesystem, enumeration and placeholder status can race; repeat the audit before decisions. No automatic deletion, folder consolidation, rename, upload, or sync is implemented. This is an independent project, not a Microsoft product.

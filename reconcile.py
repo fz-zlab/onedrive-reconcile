@@ -10,11 +10,13 @@ from pathlib import Path, PurePosixPath
 import stat
 import subprocess
 import sys
+import time
+from progress import Progress
 import unicodedata
 from collections import defaultdict, Counter
 from datetime import datetime, timezone
 
-VERSION = "1.1.0"
+VERSION = "1.2.0"
 DATALESS = 0x40000000  # macOS SF_DATALESS File Provider flag
 
 def excluded(p):
@@ -137,7 +139,7 @@ def scan_local(root, content=False, hydrate=False, base=None, shallow=False):
                 err(rel, "stat", e)
     return items, errors, ignored
 
-def scan_bounded(root, content=False, hydrate=False, timeout=120, workers=4, split_depth=4):
+def scan_bounded(root, content=False, hydrate=False, timeout=120, workers=4, split_depth=4, checkpoint=None, progress=None):
     """A stalled File Provider directory cannot block the entire scan forever.
 
     Start with a shallow root scan. Run recursive subtree workers with hard
@@ -146,6 +148,22 @@ def scan_bounded(root, content=False, hydrate=False, timeout=120, workers=4, spl
     """
     worker = Path(__file__).with_name("scanner.py")
     items, errors, ignored = {}, [], []
+    finished = 0
+    queued = 1  # root scan
+    files = dirs = 0
+    def notify(result, failure=None):
+        nonlocal files, dirs, finished
+        finished += 1
+        if result:
+            files += sum(x["kind"]=="file" for x in result[0].values())
+            dirs += sum(x["kind"]=="dir" for x in result[0].values())
+        if checkpoint:
+            checkpoint(result, failure)
+        if progress:
+            progress.update(local_files=files,local_dirs=dirs,local_tasks_finished=finished,
+                            local_tasks_queued=queued,local_errors=len(errors))
+    if progress:
+        progress.update(local_tasks_queued=queued)
     def run(base, shallow):
         cmd = [sys.executable, str(worker), str(root), str(base),
                str(int(content)), str(int(hydrate)), str(int(shallow))]
@@ -167,8 +185,12 @@ def scan_bounded(root, content=False, hydrate=False, timeout=120, workers=4, spl
         return [root/p for p,e in a.items() if e["kind"]=="dir"]
     first, failure = run(root, True)
     if failure:
-        return items,[failure],ignored
+        errors.append(failure)
+        notify(None,failure)
+        return items,errors,ignored
     tasks = [(p,0) for p in merge(first)]
+    queued += len(tasks)
+    notify(first)
     def work(task):
         base,depth = task
         result,failure = run(base,False)
@@ -184,21 +206,120 @@ def scan_bounded(root, content=False, hydrate=False, timeout=120, workers=4, spl
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
         while tasks:
             next_tasks = []
-            for result,failure,children in pool.map(work,tasks):
+            # Consume completed workers immediately; a stalled first task
+            # must not hide progress from the other workers.
+            futures = [pool.submit(work,task) for task in tasks]
+            for future in concurrent.futures.as_completed(futures):
+                result,failure,children = future.result()
                 if result:
                     merge(result)
                 if failure:
                     errors.append(failure)
+                queued += len(children)
+                notify(result,failure)
                 next_tasks.extend(children)
             tasks = next_tasks
     return items,errors,ignored
 
-def run_rclone(args):
-    # No shell and no credentials passed on command line. rclone handles OAuth.
-    proc = subprocess.run(["rclone", *args], capture_output=True, text=True)
-    if proc.returncode:
-        raise RuntimeError("rclone failed; no valid cloud inventory: " + proc.stderr[-2000:])
-    return proc.stdout
+def stream_cloud_listing(command, out, progress):
+    """Persist the actual listing incrementally; only certify a valid success.
+
+    rclone lsjson emits a JSON array with one entry per line. Count parsed
+    records as they arrive, and validate the entire array again before
+    publishing a completed checkpoint. stderr is preserved privately.
+    """
+    partial = out/"cloud-listing.partial.json"
+    files = dirs = 0
+    digest = hashlib.sha256()
+    last_sync = time.monotonic()
+    records_since_sync = 0
+    started = datetime.now(timezone.utc).isoformat()
+    with partial.open("xb",buffering=0) as raw, (out/"rclone-stderr.log").open("xb") as stderr:
+        proc = subprocess.Popen(command,stdout=subprocess.PIPE,stderr=stderr)
+        try:
+            for line in proc.stdout:
+                raw.write(line)
+                digest.update(line)
+                stripped = line.strip()
+                if stripped not in (b"",b"[",b"]",b"[]"):
+                    # A format change or malformed record is not silently
+                    # counted. Preserve the partial stream for diagnosis.
+                    obj = json.loads(stripped.rstrip(b","))
+                    if not isinstance(obj,dict) or type(obj.get("IsDir")) is not bool:
+                        raise ValueError("Unexpected rclone listing record")
+                    if obj["IsDir"]:
+                        dirs += 1
+                    else:
+                        files += 1
+                    records_since_sync += 1
+                    progress.update(cloud_files=files,cloud_dirs=dirs)
+                now = time.monotonic()
+                if records_since_sync>=1000 or now-last_sync>=5:
+                    os.fsync(raw.fileno())
+                    last_sync = now
+                    records_since_sync = 0
+            code = proc.wait()
+            if code:
+                raise RuntimeError(f"rclone exited {code}; partial listing and stderr kept, not a valid inventory")
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait()
+            if proc.stdout:
+                proc.stdout.close()
+            os.fsync(raw.fileno())
+            stderr.flush()
+            os.fsync(stderr.fileno())
+    with partial.open("r",encoding="utf-8") as f:
+        data = json.load(f)
+    if not isinstance(data,list) or len(data)!=files+dirs:
+        raise ValueError("Cloud record-count invariant failed")
+    items = cloud_json(data)
+    final = out/"cloud-listing.json"
+    # New report directory, never replace an existing completed checkpoint.
+    if final.exists() or final.is_symlink():
+        raise ValueError("Completed cloud checkpoint already exists")
+    partial.rename(final)
+    write_json(out/"cloud-listing-complete.json", {
+        "status":"complete","started":started,"finished":datetime.now(timezone.utc).isoformat(),
+        "raw_files":files,"raw_dirs":dirs,"in_scope_entries":len(items),
+        "sha256":digest.hexdigest(),"remote":command[2] if len(command)>2 else None,
+        "note":"Complete successful listing, not an atomic or continuously current snapshot."
+    })
+    return items
+
+def load_cloud_checkpoint(path):
+    if ".partial." in path.name:
+        raise ValueError("Partial cloud checkpoint cannot be used as a comparison inventory")
+    marker = path.with_name("cloud-listing-complete.json")
+    if path.name=="cloud-listing.json":
+        if not marker.is_file():
+            raise ValueError("Cloud checkpoint lacks its completion marker")
+        with marker.open(encoding="utf-8") as f:
+            receipt = json.load(f)
+        h = hashlib.sha256()
+        with path.open("rb") as f:
+            for block in iter(lambda:f.read(1024*1024),b""):
+                h.update(block)
+        if receipt.get("status")!="complete" or receipt.get("sha256")!=h.hexdigest():
+            raise ValueError("Cloud checkpoint checksum mismatch")
+    with path.open(encoding="utf-8") as f:
+        return cloud_json(json.load(f))
+
+def local_checkpoint_writer(stream):
+    def save(result,failure):
+        # One record per completed worker/task. Persistent failures are also
+        # logged; absent records are not proof of absence.
+        record = {"result":result,"failure":failure}
+        json.dump(record,stream,ensure_ascii=True,separators=(",",":"))
+        stream.write("\n")
+        stream.flush()
+        os.fsync(stream.fileno())
+    return save
 
 def cloud_json(data):
     if not isinstance(data, list):
@@ -315,11 +436,15 @@ def write_tsv(path, rows, columns):
         w = csv.DictWriter(f, fieldnames=columns, delimiter="\t", extrasaction="ignore")
         w.writeheader()
         w.writerows(rows)
+        f.flush()
+        os.fsync(f.fileno())
 
 def write_json(path, value):
     with path.open("x",encoding="utf-8") as f:
         json.dump(value, f, ensure_ascii=True, indent=2)
         f.write("\n")
+        f.flush()
+        os.fsync(f.fileno())
 
 def audit(args):
     raw_root = Path(args.local).expanduser()
@@ -332,18 +457,29 @@ def audit(args):
     out = raw_out.resolve()
     if out == root or root in out.parents or out == Path.cwd().resolve() or Path.cwd().resolve() in out.parents:
         raise ValueError("Reports must be outside the scanned folder and current working directory")
+    # Create the exclusive report folder before the first network operation.
+    out.mkdir(mode=0o700,parents=False,exist_ok=False)
+    print("Audit output:",out,flush=True)
+    with Progress(out,args.progress_interval) as progress:
+        return audit_into(args,root,out,progress)
+
+def audit_into(args,root,out,progress):
     start = datetime.now(timezone.utc).isoformat()
     if args.remote:
         if ":" not in args.remote or args.remote.startswith("-"):
             raise ValueError("Use an rclone remote, e.g. onedrive:")
-        cloud = cloud_json(json.loads(run_rclone(["lsjson", args.remote, "--recursive", "--hash", "--exclude", "/Personal Vault/**", "--exclude", "/Personal Vault"])))
+        progress.phase("cloud_listing")
+        cloud = stream_cloud_listing(["rclone","lsjson",args.remote,"--recursive","--hash",
+                                      "--exclude","/Personal Vault/**","--exclude","/Personal Vault"],out,progress)
         files_only = False
         source = "live rclone listing"
     elif args.cloud_json:
-        cloud = cloud_json(json.loads(Path(args.cloud_json).read_text(encoding="utf-8")))
+        progress.phase("load_cloud_snapshot")
+        cloud = load_cloud_checkpoint(Path(args.cloud_json))
         files_only = args.files_only
         source = "user-supplied JSON snapshot (completeness not independently verified)"
     else:
+        progress.phase("load_cloud_snapshot")
         cloud = cloud_tsv(args.cloud_tsv, args.legacy_headerless)
         files_only = True
         source = "historical TSV (completeness not independently verified)"
@@ -352,21 +488,27 @@ def audit(args):
         raise ValueError(f"Cloud count mismatch: expected {args.expected_cloud_files}, observed {file_count}")
     if not cloud and not args.allow_empty_cloud:
         raise ValueError("Empty cloud inventory; verify account/scope or explicitly allow empty")
-    local, errors, ignored = scan_bounded(root,args.hash_local,args.hydrate_placeholders,args.scan_timeout,args.workers,args.split_depth)
+    progress.update(cloud_files=file_count,cloud_dirs=len(cloud)-file_count)
+    # This normalized snapshot is written before local scanning, even if
+    # later work is interrupted.
+    write_json(out/"cloud-inventory.json",cloud)
+    progress.phase("local_scan")
+    with (out/"local-checkpoints.jsonl").open("x",encoding="utf-8") as stream:
+        local, errors, ignored = scan_bounded(root,args.hash_local,args.hydrate_placeholders,
+            args.scan_timeout,args.workers,args.split_depth,local_checkpoint_writer(stream),progress)
+    write_json(out/"local-inventory.json",local)
+    write_json(out/"scan-errors.json",errors)
+    write_json(out/"ignored.json",ignored)
+    progress.phase("compare")
     baseline = cloud_tsv(args.baseline_tsv) if args.baseline_tsv else None
-    # Run output is created only once. No output inside a sync root/repo.
-    out.mkdir(mode=0o700, parents=False, exist_ok=False)
     gaps = [x["path"] for x in errors if x.get("stage")!="hash"] + [x["path"] for x in ignored if x["reason"]=="symlink or non-regular object"]
     incomplete = bool(errors or gaps or not args.remote or not local and not args.allow_empty_local)
     rows = compare(local,cloud,incomplete,files_only,gaps if local or args.allow_empty_local else ["."] ,not args.remote)
     columns = ["relative_path","classification","exact_path_classification","local_logical_size","cloud_logical_size","local_placeholder","compared_hashes","name_variants"]
+    progress.phase("write_reports")
     write_tsv(out/"reconciliation.tsv",rows,columns)
     write_tsv(out/"discrepancies.tsv",(r for r in rows if r["classification"] not in ("hash_match","directory_present","same_size_unverified")),columns)
     write_tsv(out/"unverified.tsv",(r for r in rows if r["classification"]=="same_size_unverified"),columns)
-    write_json(out/"local-inventory.json",local)
-    write_json(out/"cloud-inventory.json",cloud)
-    write_json(out/"scan-errors.json",errors)
-    write_json(out/"ignored.json",ignored)
     write_tsv(out/"long-paths.tsv",path_issues(local.keys() | cloud.keys(),args.path_threshold,root),["relative_path","utf16_units","max_component_bytes","local_absolute_bytes"])
     write_tsv(out/"name-variants.tsv",(r for r in rows if r["name_variants"]),columns)
     write_tsv(out/"placeholders.tsv",(r for r in rows if r["local_placeholder"]),columns)
@@ -406,7 +548,9 @@ def audit(args):
             f.flush()
             os.fsync(f.fileno())
     print(json.dumps(summary,indent=2))
-    return 2 if incomplete or any(r["classification"] not in ("directory_present","hash_match") for r in rows) else 0
+    result = 2 if incomplete or any(r["classification"] not in ("directory_present","hash_match") for r in rows) else 0
+    progress.update(phase="finished",status="review_required" if result==2 else "finished")
+    return result
 
 def main(argv=None):
     parser=argparse.ArgumentParser(description=__doc__)
@@ -428,17 +572,21 @@ def main(argv=None):
     parser.add_argument("--out",required=True,help="new private report directory outside source and repo")
     parser.add_argument("--hash-local",action="store_true",help="read available files; known macOS placeholders skipped")
     parser.add_argument("--hydrate-placeholders",action="store_true",help="with --hash-local, also attempt known dataless files (may download them)")
+    parser.add_argument("--progress-interval",type=float,default=15,help="seconds between progress heartbeats")
     parser.add_argument("--path-threshold",type=int,default=350,help="warning threshold, not a definitive provider limit")
     args=parser.parse_args(argv)
     try:
-        if args.path_threshold < 1 or args.scan_timeout <= 0 or not 1<=args.workers<=16 or args.split_depth<0:
+        if args.path_threshold < 1 or args.scan_timeout <= 0 or args.progress_interval <= 0 or not 1<=args.workers<=16 or args.split_depth<0:
             raise ValueError("Invalid scan limits")
         if args.hydrate_placeholders and not args.hash_local:
             raise ValueError("--hydrate-placeholders requires --hash-local")
         if args.legacy_headerless and not args.cloud_tsv:
             raise ValueError("--legacy-headerless requires --cloud-tsv")
         return audit(args)
-    except (OSError,ValueError,RuntimeError,KeyError,TypeError) as e:
+    except KeyboardInterrupt:
+        print("Audit interrupted; partial checkpoints retained. Do not treat them as complete.",file=sys.stderr)
+        return 130
+    except (OSError,ValueError,RuntimeError,KeyError,TypeError,csv.Error) as e:
         print("Audit failed (do not treat partial results as complete): "+str(e),file=sys.stderr)
         return 1
 

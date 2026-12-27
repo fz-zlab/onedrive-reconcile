@@ -62,7 +62,7 @@ class Reconciliation(unittest.TestCase):
         with tempfile.TemporaryDirectory() as t:
             p=Path(t);root=p/"local";root.mkdir();(root/"a").write_bytes(b"x")
             records=[{"Path":"a","Size":1,"IsDir":False,"Hashes":{"SHA-256":hashlib.sha256(b"x").hexdigest()}}]
-            with patch("reconcile.run_rclone",return_value=json.dumps(records)):
+            with patch("reconcile.stream_cloud_listing",return_value=reconcile.cloud_json(records)):
                 result=reconcile.main(["--local",str(root),"--remote","test:","--out",str(p/"report"),"--hash-local"])
             self.assertEqual(result,0)
             self.assertEqual(json.loads((p/"report"/"summary.json").read_text())["classifications"],{"hash_match":1})
