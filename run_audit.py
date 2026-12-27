@@ -1,0 +1,93 @@
+#!/usr/bin/env python3
+"""Run a read-only audit with reports on an explicitly mounted external volume."""
+import argparse
+import csv
+from datetime import datetime
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+from reconcile import cloud_tsv
+
+def choose_baseline(base, count, explicit=None):
+    if explicit:
+        paths = [explicit]
+    else:
+        paths = sorted(base.glob("Final-Archive-vs-Cloud-Reconciliation*/reconciliation.tsv"))
+    candidates = []
+    for path in paths:
+        if not explicit and (path.is_symlink() or path.parent.is_symlink() or base.resolve() not in path.resolve().parents):
+            raise ValueError("Unsafe baseline location: " + str(path))
+        if not (path.parent / "RECONCILIATION-COMPLETE.txt").is_file():
+            continue
+        # The historic expected count refers to raw valid cloud entries, before
+        # excluding the explicitly out-of-scope Vault and Finder metadata.
+        with path.open(encoding="utf-8-sig", newline="") as f:
+            reader = csv.DictReader(f, delimiter="\t")
+            fields = reader.fieldnames or []
+            size_col = "cloud_logical_size" if "cloud_logical_size" in fields else "logical_size"
+            if "relative_path" not in fields or size_col not in fields:
+                raise ValueError("Unrecognized baseline format: " + str(path))
+            raw_count = sum(bool(row[size_col]) for row in reader)
+        inventory = cloud_tsv(path)
+        if count is None or raw_count == count:
+            candidates.append((path, inventory))
+    if not candidates:
+        raise ValueError("No completed baseline matches the requested count")
+    if any(inventory != candidates[0][1] for _, inventory in candidates[1:]):
+        raise ValueError("Conflicting completed baselines; select one explicitly")
+    return candidates[0][0]
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--ssd", required=True, help="mounted external volume root")
+    parser.add_argument("--local", default=str(Path.home()/"Library/CloudStorage/OneDrive-Personal"))
+    parser.add_argument("--remote", required=True, help="matching configured read-only rclone remote")
+    parser.add_argument("--baseline", type=Path, help="completed historical reconciliation.tsv; optional")
+    parser.add_argument("--baseline-count", type=int, help="find completed historical baseline with this cloud file count")
+    parser.add_argument("--scan-timeout", type=float, default=180)
+    parser.add_argument("--workers", type=int, default=4)
+    args = parser.parse_args(argv)
+    try:
+        volume = Path(args.ssd).expanduser().resolve(strict=True)
+        if not os.path.ismount(volume) or volume == Path(volume.anchor):
+            raise ValueError("SSD must be a mounted volume root, not the system root")
+        base = volume/"OneDrive-Reconciliation"
+        if base.is_symlink():
+            raise ValueError("Audit base may not be a symbolic link")
+        base.mkdir(mode=0o700, exist_ok=True)
+        if base.stat().st_dev != volume.stat().st_dev:
+            raise ValueError("Audit destination is on a different volume")
+        baseline = None
+        if args.baseline or args.baseline_count is not None:
+            if args.baseline_count is not None and args.baseline_count < 0:
+                raise ValueError("Baseline count must be nonnegative")
+            explicit = args.baseline.expanduser().resolve(strict=True) if args.baseline else None
+            if explicit is not None and (volume not in explicit.parents or explicit.stat().st_dev!=volume.stat().st_dev):
+                raise ValueError("Explicit baseline must be on the selected SSD")
+            baseline = choose_baseline(base,args.baseline_count,explicit)
+            if volume not in baseline.resolve().parents or baseline.stat().st_dev!=volume.stat().st_dev:
+                raise ValueError("Baseline is not on the selected SSD")
+        out = base/("Audit-"+datetime.now().strftime("%Y%m%d-%H%M%S-%f"))
+        script = Path(__file__).resolve().with_name("reconcile.py")
+        cmd = [sys.executable,str(script),"--local",args.local,"--remote",args.remote,
+               "--out",str(out),"--scan-timeout",str(args.scan_timeout),"--workers",str(args.workers)]
+        if baseline:
+            cmd.extend(["--baseline-tsv",str(baseline)])
+            print("Historical baseline:",baseline,flush=True)
+        print("Audit output:",out,flush=True)
+        result = subprocess.run(cmd,cwd=script.parent)
+        if result.returncode == 2:
+            print("Audit finished with discrepancies or incomplete verification. Review the reports.",flush=True)
+        elif result.returncode == 0:
+            print("Audit completed; review the summary.",flush=True)
+        else:
+            print("Audit failed. Do not treat any partial report as complete.",file=sys.stderr)
+        return result.returncode
+    except (OSError, ValueError, KeyError, TypeError, csv.Error) as e:
+        print("Runner stopped: "+str(e),file=sys.stderr)
+        return 1
+
+if __name__ == "__main__":
+    sys.exit(main())

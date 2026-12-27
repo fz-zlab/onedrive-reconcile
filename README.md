@@ -28,6 +28,27 @@ Start with metadata only. The local scanner runs isolated subprocesses with per-
 
 For a second, stronger pass, add `--hash-local` and choose a new output directory. This reads accessible local files but skips files marked with the macOS dataless flag. **Even this may trigger downloads** if the provider does not expose that flag or a file changes state during scanning. Explicitly adding `--hydrate-placeholders` also attempts to read known placeholders; this can consume substantial disk space, bandwidth and time. Do not use it indiscriminately on a large Files On-Demand tree. The tool compares available SHA-256, SHA-1, MD5 and QuickXor hashes. QuickXor, MD5 and SHA-1 are weaker than SHA-256 and do not prove cryptographic identity; verify SHA-256 independently before destructive decisions.
 
+## Reusable external-drive runner
+
+Clone this repository onto the external drive once, then update it with
+`git pull --ff-only` when you want the latest release. From any directory:
+
+```sh
+bash /path/to/onedrive-reconcile/run_onedrive_audit.sh \
+  --ssd "/Volumes/ExternalDrive" --remote onedrive_ro:
+```
+
+The runner validates that the selected volume is mounted, creates a timestamped
+report directory under its `OneDrive-Reconciliation` directory, and runs a
+metadata-only audit using the default macOS OneDrive Personal local root.
+Override that root with `--local` as needed. To automatically locate an older
+completed reconciliation TSV, add `--baseline-count N` (its historical cloud
+record count); conflicting candidates cause the runner to stop. Or pass
+`--baseline /path/on/ssd/reconciliation.tsv` explicitly. Baselines must have a
+completion marker and are never edited. Exit code 2 means discrepancies or
+incomplete verification; review the reports instead of attempting automatic
+repair. The runner never resets OneDrive or modifies source files.
+
 ## Reuse older inventory snapshots
 
 ```sh
