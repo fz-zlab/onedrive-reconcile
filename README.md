@@ -168,3 +168,39 @@ It downloads only the chosen source, verifies it against the audit's size and pr
 ## Scope and limitations
 
 Version 1.1 and later incorporate methods from recovered historical reconciliation scripts, without publishing their account-specific paths or personal filenames: exact relative path and logical size, fail-closed absence classifications, separate normalization checks, dataless detection, bounded subprocess scanning with shallow fallback/subdivision, strict count validation, historical TSV import, a completion marker, and verified recovery staging. The older TSV format is supported. Live cloud listing and local walk are not simultaneous atomic snapshots; avoid editing files during the run and repeat it before decisions. The drive listing may omit inaccessible items or provider-specific content, version histories, recycle bins or shared items; audit only the intended matching scope. Symbolic links and nonregular objects are never followed, and the top-level Personal Vault and Finder .DS_Store files are excluded from comparison. Vault is deliberately outside the audit scope. On a concurrently changing filesystem, enumeration and placeholder status can race; repeat the audit before decisions. No automatic deletion, folder consolidation, rename, upload, or sync is implemented. This is an independent project, not a Microsoft product.
+
+## Preserve discrepant local data before any sync repair
+
+On a mounted separate filesystem, use the metadata-only audit's normalized
+inventories to select every local-only file and local file with a conflicting
+cloud size or type. The selection uses the inventory independently of any
+later analysis labels.
+
+```sh
+python3 preserve_discrepancies.py --audit /path/to/existing-audit \
+  --local "$HOME/Library/CloudStorage/OneDrive-Personal" \
+  --out /path/to/external-drive/new-preservation-directory --execute
+```
+
+Omit `--execute` for a dry run. The program refuses an existing backup
+directory, a mismatched local root, backup paths inside the sync root, and a
+destination on the same mounted filesystem. It skips audited dataless
+placeholders; currently dataless candidates, unsafe symlinks and concurrent
+changes are rejected. It cannot guarantee that a cloud provider will never
+hydrate a file whose metadata misrepresents its download state.
+
+The program reads only candidate files, copies their data forks to numbered
+objects, fsyncs and independently reopens those objects for SHA-256 readback,
+and saves the original paths, modes, sizes, timestamps and checksums in
+`manifest.jsonl`. The object names are intentionally not the original paths,
+to avoid path-length or case-insensitive collisions on the backup volume.
+Progress is printed every 100 candidates. On failure or interruption,
+preserve all objects and the manifest; no retry overwrites a prior backup.
+`backup-summary.json` lists completed, skipped and error counts.
+
+This is **not a complete Mac filesystem backup**: resource forks, ACLs,
+extended attributes, empty directories, files added since the inventory,
+and any scan gaps are not covered. Do not reset/unlink OneDrive or delete
+anything based on this output alone. Preserve metadata with a separate
+suitable Mac backup before any destructive changes. Fresh inventories and
+independent content verification remain necessary.
