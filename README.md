@@ -204,3 +204,16 @@ and any scan gaps are not covered. Do not reset/unlink OneDrive or delete
 anything based on this output alone. Preserve metadata with a separate
 suitable Mac backup before any destructive changes. Fresh inventories and
 independent content verification remain necessary.
+
+## Verify historical missing paths against a separate archive (offline)
+
+If you have already prepared path-level cross-reference reports, the
+`verify_recovery_evidence.py` helper reads exact historical missing paths
+from a known archive root, computes SHA-256 and supported provider hashes,
+and compares them to saved current cloud metadata. It also rechecks the
+preserved old consolidated-tree objects from the preservation manifest.
+Use `--help` for options; specify `--retained-prefix` to separately count
+matching candidates inside a retained cloud folder. All sources are read-only;
+choose a new output directory under the audit. QuickXor matches are not
+cryptographic content verification, and no exact-path archive match does not
+establish loss. No live OneDrive calls or repairs are performed.
