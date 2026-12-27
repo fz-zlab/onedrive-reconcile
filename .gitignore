@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+.env
+.env.*
+*.conf
+*.tsv
+*.csv
+*.json
+*.partial
+reports/
+audit*/
+staging*/
+.DS_Store
