@@ -18,6 +18,9 @@ def plan(cloud,local,depth):
     package={p for p in missing if p.endswith(".pkgf") and local.get(p[:-5],{}).get("kind")=="dir"}
     normalized={p for p in missing-package if norm(p) in local_file_norm}
     remaining=missing-package-normalized
+    return remaining,package,normalized,choose_targets(remaining,local,depth)
+
+def choose_targets(remaining,local,depth):
     targets=set()
     for p in remaining:
         parts=p.split("/")[:-1]
@@ -32,7 +35,36 @@ def plan(cloud,local,depth):
         targets={"."}
     else:
         targets={p for p in targets if not any("/".join(p.split("/")[:i]) in targets for i in range(1,len(p.split("/"))))}
-    return remaining,package,normalized,sorted(targets)
+    return sorted(targets)
+
+def retry_plan(audit,previous,remaining,old,depth):
+    """Use a completed scoped run as a worklist, never as fresh observations."""
+    previous=previous.resolve(strict=True)
+    if previous.parent!=audit:
+        raise ValueError("Retry must use a completed targeted report directly under this audit")
+    reports=json.loads((previous/"targeted-summary.json").read_text())["reports"]
+    if not reports:
+        raise ValueError("Previous targeted report has no completed passes")
+    last=reports[-1]
+    i=last["pass"]
+    if not isinstance(i,int) or not 1<=i<=12:
+        raise ValueError("Invalid previous pass number")
+    with (previous/f"unobserved-{i:02}.tsv").open(encoding="utf-8",newline="") as f:
+        reader=csv.DictReader(f,delimiter="\t")
+        if reader.fieldnames!=["relative_path"]:
+            raise ValueError("Invalid previous worklist columns")
+        rows=[valid_path(r["relative_path"]) for r in reader]
+    retry=set(rows)
+    if len(rows)!=len(retry) or len(retry)!=last["target_paths_still_not_observed"] or not retry<=remaining:
+        raise ValueError("Previous worklist does not match the saved audit or receipt")
+    observed=json.loads((previous/f"scoped-inventory-{i:02}.json").read_text())
+    if any(observed.get(p,{}).get("kind")=="file" for p in retry):
+        raise ValueError("Previous worklist conflicts with scoped inventory")
+    # Directory hints only; subsequent scans must see files again themselves.
+    hints=dict(old)
+    hints.update({valid_path(p):v for p,v in observed.items() if v["kind"]=="dir"})
+    return retry,choose_targets(retry,hints,depth)
+
 
 def safe_bases(root,targets):
     bases=[]
@@ -59,11 +91,12 @@ def main(argv=None):
     p.add_argument("--passes",type=int,default=3)
     p.add_argument("--delay",type=float,default=30)
     p.add_argument("--depth",type=int,default=3)
+    p.add_argument("--retry-from",type=Path,help="Completed targeted report under the same audit; retry only its final worklist")
     p.add_argument("--workers",type=int,default=4)
     p.add_argument("--scan-timeout",type=float,default=180)
     a=p.parse_args(argv)
     try:
-        if not 1<=a.passes<=12 or not 1<=a.depth<=5 or not 1<=a.workers<=16 or a.delay<0 or a.scan_timeout<=0:
+        if not 1<=a.passes<=12 or not 1<=a.depth<=12 or not 1<=a.workers<=16 or a.delay<0 or a.scan_timeout<=0:
             raise ValueError("Invalid pass or worker limits")
         audit=a.audit.resolve(strict=True);root=a.local.resolve(strict=True);out=a.out.resolve()
         if out.exists() or audit not in out.parents or root==out or root in out.parents:
@@ -76,10 +109,14 @@ def main(argv=None):
             raise ValueError("Saved local count or root does not match audit")
         cloud=load_saved_audit(audit,valid_path)
         remaining,packages,normalized,targets=plan(cloud,old,a.depth)
+        initial_missing=len(remaining)
+        if a.retry_from is not None:
+            remaining,targets=retry_plan(audit,a.retry_from,remaining,old,a.depth)
+            print(f"Reusing previous unobserved worklist ({len(remaining):,} of {initial_missing:,} original targets); earlier observations are not reverified.",flush=True)
         print(f"Retry {len(remaining):,} unobserved file paths in {len(targets):,} scoped subtrees; {len(packages):,} package and {len(normalized):,} normalization candidates excluded from retry, not verified.",flush=True)
         bases=safe_bases(root,targets)
         out.mkdir(mode=0o700)
-        write_json(out/"target-plan.json",{"expected_paths":len(remaining),"package_candidates":len(packages),"normalization_candidates":len(normalized),"targets":targets})
+        write_json(out/"target-plan.json",{"expected_paths":len(remaining),"original_target_count":initial_missing,"retry_from":str(a.retry_from.resolve()) if a.retry_from else None,"package_candidates":len(packages),"normalization_candidates":len(normalized),"targets":targets})
         write_paths(out/"package-candidates.tsv",packages)
         write_paths(out/"normalization-candidates.tsv",normalized)
         reports=[]

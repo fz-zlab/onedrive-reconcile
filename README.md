@@ -269,3 +269,18 @@ not an updated full-drive reconciliation. It performs metadata operations
 only, may trigger provider metadata population, and makes no intentional
 file-content download or modification. Preserve new local-only files before
 any repair and confirm all remaining evidence with a final full audit.
+
+For a narrower follow-up, pass the previous completed targeted report under
+the same audit and increase the directory planning depth (up to 12):
+
+```sh
+python3 targeted_rescan.py --audit /path/to/saved-audit \
+  --local "$HOME/Library/CloudStorage/OneDrive-Personal" \
+  --retry-from /path/to/saved-audit/TargetedRetry-EXAMPLE \
+  --out /path/to/saved-audit/TargetedRetry-FOLLOWUP --depth 8 --passes 3
+```
+
+This retries only the previous final unobserved worklist and uses earlier
+directory observations as planning hints. It does not reverify previously
+seen paths. Both the previous and new reports must be retained; the original
+saved full audit remains the comparison basis.
