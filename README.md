@@ -284,3 +284,30 @@ This retries only the previous final unobserved worklist and uses earlier
 directory observations as planning hints. It does not reverify previously
 seen paths. Both the previous and new reports must be retained; the original
 saved full audit remains the comparison basis.
+
+## Verify package and filename representation candidates
+
+Microsoft OneDrive stores macOS packages as cloud files with an appended
+`.pkgf` extension while compatible Macs display their expanded directories.
+A directory match alone does not prove content equivalence. The verifier
+records local descendant counts, placeholder counts, cloud container
+sizes/checksums, and ambiguous or unique normalized path candidates.
+
+```sh
+python3 verify_representation.py --audit /path/to/saved-audit \
+  --local "$HOME/Library/CloudStorage/OneDrive-Personal" \
+  --out /path/to/saved-audit/Representation-EXAMPLE
+```
+
+By default this uses saved metadata only. Add `--hydrate-normalized` to
+explicitly permit on-demand downloads of unique, same-size normalized
+file candidates and check their local data against recorded cloud hashes.
+Alternatively `--hash-normalized` reads only audit-resident files which
+are still non-dataless. No rename or deletion takes place.
+
+Optional `--remote READ_ONLY_REMOTE: --sample-packages 3` downloads up to
+three distinct small package container types to the new external report
+folder, verifies size and recorded provider hash, and identifies format
+hints without extracting or executing them. A sample checksum match
+does not verify the expanded local package. No package format is assumed.
+All reports and sample objects are private; do not commit them to Git.
