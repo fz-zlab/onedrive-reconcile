@@ -318,3 +318,23 @@ for sampling. The verifier requires the original live audit's remote
 to match the selected remote, and its entire normalized cloud inventory
 to equal the saved snapshot. A missing or conflicting provenance check
 stops the run before downloads or hydration.
+
+## Exact-path verification after targeted retries converge
+
+```sh
+python3 verify_remaining.py --audit /path/to/saved-audit \
+  --local "$HOME/Library/CloudStorage/OneDrive-Personal" \
+  --retry-from /path/to/saved-audit/TargetedRetry-EXAMPLE \
+  --out /path/to/saved-audit/ExactVerification-EXAMPLE \
+  --source-audit /path/to/original-live-audit --remote READ_ONLY_REMOTE:
+```
+
+The exact final unobserved worklist is independently checked against the
+original audit. The local probe enumerates directory names one level at a
+time, does not follow symlinks, and never reads file contents. If a remote
+is supplied, each outstanding cloud file is checked by a read-only stat
+request against original size, object ID (if available), and checksum.
+Use `--expected-count N` to reject the wrong worklist, or omit the remote
+for a local-only check. Per-path receipts, error details, summary, and the
+confirmed-cloud/local-unobserved worklist stay in the new audit directory.
+No repair, reset, upload, or deletion is authorized by these observations.
