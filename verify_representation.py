@@ -157,6 +157,24 @@ def sample_one(remote, r, out, number):
     except (OSError, ValueError, subprocess.TimeoutExpired) as exc:
         return {**receipt, "status":"sample_error", "error":str(exc)}
 
+def validate_sample_remote(audit, summary, cloud, remote, source_audit=None):
+    """Bind a saved snapshot to its original live audit, without weakening checks."""
+    if not remote or not remote.endswith(":") or remote.startswith("-"):
+        raise ValueError("Sampling requires an explicitly selected read-only remote")
+    source = audit
+    if source_audit is not None:
+        source = source_audit.resolve(strict=True)
+        original = json.loads((source/"summary.json").read_text())
+        if original.get("cloud_source") != "live rclone listing" or original.get("remote") != remote:
+            raise ValueError("Source audit must be a live listing from the selected remote")
+        if summary.get("remote") not in (None, remote):
+            raise ValueError("Saved audit remote conflicts with source audit")
+        if load_saved_audit(source,valid_path) != cloud:
+            raise ValueError("Source audit cloud inventory does not exactly match the saved snapshot")
+    elif summary.get("cloud_source") != "live rclone listing" or summary.get("remote") != remote:
+        raise ValueError("Saved snapshot has no matching live remote provenance; pass --source-audit")
+    return {"source_audit":str(source),"remote":remote,"exact_snapshot_match":True}
+
 def run(a):
     audit = a.audit.resolve(strict=True)
     root = a.local.resolve(strict=True)
@@ -171,8 +189,7 @@ def run(a):
         raise ValueError("Local inventory count or root does not match audit")
     cloud = load_saved_audit(audit, valid_path)
     pkg, normalized = evidence(cloud, local)
-    if a.sample_packages and (not a.remote or a.remote != summary["remote"] or not a.remote.endswith(":")):
-        raise ValueError("Sampling requires the same read-only remote used by the saved audit")
+    provenance=validate_sample_remote(audit,summary,cloud,a.remote,a.source_audit) if a.sample_packages else None
     out.mkdir(mode=0o700)
     write_json(out/"package-candidates.json", pkg)
     write_json(out/"normalization-candidates.json", normalized)
@@ -207,7 +224,7 @@ def run(a):
             samples.append(rec)
             write_json(out/f"sample-receipt-{i:02}.json",rec)
             print(f"Package sample {i}: {rec['status']} ({rec.get('format_hint','unknown')})",flush=True)
-    result={"package_candidates":len(pkg),"package_cloud_bytes":sum(r["cloud_bytes"] for r in pkg),
+    result={"sample_provenance":provenance,"package_candidates":len(pkg),"package_cloud_bytes":sum(r["cloud_bytes"] for r in pkg),
             "package_local_files":sum(r["local_files"] for r in pkg),
             "package_local_placeholder_files":sum(r["local_placeholder_files"] for r in pkg),
             "package_status":dict(Counter(r["status"] for r in pkg)),
@@ -228,6 +245,7 @@ def main(argv=None):
     for name in ("audit","local","out"):
         p.add_argument("--"+name,type=Path,required=True)
     p.add_argument("--remote")
+    p.add_argument("--source-audit",type=Path,help="Original live audit whose complete cloud inventory exactly matches a saved snapshot")
     p.add_argument("--sample-packages",type=int,choices=range(11),default=0)
     group=p.add_mutually_exclusive_group()
     group.add_argument("--hash-normalized",action="store_true",help="Read only audit-resident, currently non-dataless candidate files")

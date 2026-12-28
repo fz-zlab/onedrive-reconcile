@@ -2,7 +2,8 @@ import unittest
 import tempfile
 from pathlib import Path
 import hashlib
-from verify_representation import evidence, checksum_status, sample_selection, hydrate_worker
+import json
+from verify_representation import evidence, checksum_status, sample_selection, hydrate_worker, validate_sample_remote
 
 def file(n=1, placeholder=False):
     return {"kind":"file","size":n,"hashes":{},"placeholder":placeholder}
@@ -42,3 +43,18 @@ class RepresentationTests(unittest.TestCase):
             (root/"link").symlink_to(root/"a")
             with self.assertRaises(ValueError):hydrate_worker(root,"link",5)
             with self.assertRaises(ValueError):hydrate_worker(root,"a",4)
+
+    def test_saved_snapshot_provenance(self):
+        with tempfile.TemporaryDirectory() as t:
+            audit=Path(t)/"saved";audit.mkdir()
+            original=Path(t)/"live";original.mkdir()
+            data={"A":file()}
+            live={"cloud_source":"live rclone listing","remote":"readonly:","cloud_files":1,"cloud_entries":1}
+            saved={"cloud_source":"previous normalized audit inventory (not a live listing)","remote":None}
+            (original/"summary.json").write_text(json.dumps(live))
+            (original/"cloud-inventory.json").write_text(json.dumps(data))
+            self.assertTrue(validate_sample_remote(audit,saved,data,"readonly:",original)["exact_snapshot_match"])
+            self.assertTrue(validate_sample_remote(original,live,data,"readonly:")["exact_snapshot_match"])
+            with self.assertRaises(ValueError):validate_sample_remote(audit,saved,data,"readonly:")
+            with self.assertRaises(ValueError):validate_sample_remote(audit,saved,data,"different:",original)
+            with self.assertRaises(ValueError):validate_sample_remote(audit,saved,{"A":file(2)},"readonly:",original)

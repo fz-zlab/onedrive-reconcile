@@ -311,3 +311,10 @@ folder, verifies size and recorded provider hash, and identifies format
 hints without extracting or executing them. A sample checksum match
 does not verify the expanded local package. No package format is assumed.
 All reports and sample objects are private; do not commit them to Git.
+
+When the audit reused a stored cloud inventory rather than listing the
+remote directly, supply `--source-audit /path/to/original-live-audit`
+for sampling. The verifier requires the original live audit's remote
+to match the selected remote, and its entire normalized cloud inventory
+to equal the saved snapshot. A missing or conflicting provenance check
+stops the run before downloads or hydration.
