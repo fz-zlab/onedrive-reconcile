@@ -248,3 +248,24 @@ A new report directory preserves the original audit and all new checkpoints.
 The cloud inventory is historical, so this is not a fresh live verification
 and never authorizes repairs or deletions. Provider metadata enumeration may
 still cause network requests from OneDrive itself.
+
+## Targeted retry after a local metadata rescan
+
+When an earlier complete report has many unresolved cloud file paths,
+`targeted_rescan.py` plans non-overlapping subtrees based on saved cloud
+and local inventories and retries only those scopes. Exact-path package
+(.pkgf versus local directory) and Unicode/case candidates are reported
+separately, not treated as verified content. For example:
+
+```sh
+python3 targeted_rescan.py --audit /path/to/saved-audit \
+  --local "$HOME/Library/CloudStorage/OneDrive-Personal" \
+  --out /path/to/saved-audit/TargetedRetry-EXAMPLE --passes 3
+```
+
+Each pass saves a scoped inventory, per-subtree checkpoints, unobserved
+paths and newly observed local-only files. These are **partial inventories**,
+not an updated full-drive reconciliation. It performs metadata operations
+only, may trigger provider metadata population, and makes no intentional
+file-content download or modification. Preserve new local-only files before
+any repair and confirm all remaining evidence with a final full audit.

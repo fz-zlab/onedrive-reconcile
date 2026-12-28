@@ -141,7 +141,7 @@ def scan_local(root, content=False, hydrate=False, base=None, shallow=False):
                 err(rel, "stat", e)
     return items, errors, ignored
 
-def scan_bounded(root, content=False, hydrate=False, timeout=120, workers=4, split_depth=4, checkpoint=None, progress=None):
+def scan_bounded(root, content=False, hydrate=False, timeout=120, workers=4, split_depth=4, checkpoint=None, progress=None, initial_bases=None):
     """A stalled File Provider directory cannot block the entire scan forever.
 
     Start with a shallow root scan. Run recursive subtree workers with hard
@@ -185,14 +185,25 @@ def scan_bounded(root, content=False, hydrate=False, timeout=120, workers=4, spl
         errors.extend(b)
         ignored.extend(c)
         return [root/p for p,e in a.items() if e["kind"]=="dir"]
-    first, failure = run(root, True)
-    if failure:
-        errors.append(failure)
-        notify(None,failure)
-        return items,errors,ignored
-    tasks = [(p,0) for p in merge(first)]
-    queued += len(tasks)
-    notify(first)
+    if initial_bases is None:
+        first, failure = run(root, True)
+        if failure:
+            errors.append(failure)
+            notify(None,failure)
+            return items,errors,ignored
+        tasks = [(p,0) for p in merge(first)]
+        queued += len(tasks)
+        notify(first)
+    else:
+        # Explicit scoped scan; do not merge unscanned roots or claim coverage.
+        bases = [Path(p) for p in initial_bases]
+        if any(p!=root and root not in p.parents for p in bases):
+            raise ValueError("Scoped target outside local root")
+        if len(set(bases))!=len(bases) or any(a!=b and a in b.parents for a in bases for b in bases):
+            raise ValueError("Scoped targets overlap")
+        tasks=[(p,0) for p in bases]
+        queued=len(tasks)
+        if progress:progress.update(local_tasks_queued=queued)
     def work(task):
         base,depth = task
         result,failure = run(base,False)
